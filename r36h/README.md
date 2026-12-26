@@ -1,4 +1,4 @@
-# Horizon for R36H: developer guide
+# R36S and R36H port: developer guide
 
 - `Horizon.sh`: the script the console runs. It explains every setting of the port.
 - `release/`: the converter scripts for the PC, the default files for the card and `package.sh`.

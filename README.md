@@ -1,14 +1,14 @@
-# Horizon for R36H
+# Minecraft: Java Edition on the R36S and R36H
 
-Minecraft: Java Edition 26.3 running **natively on the R36H**, with no streaming and no Wi-Fi, at around 60 fps.
+Minecraft: Java Edition 26.3 running **natively on the R36S, R36H and similar RK3326 handhelds**, with no streaming and no Wi-Fi, at around 60 fps.
 
-This is a port of [Horizon](https://github.com/horizon-rust/horizon), a community rewrite of Minecraft in Rust. It adapts Horizon to the console's screen, controls, Mali-G31 GPU and 1 GB of RAM.
+This is an unofficial port based on [Horizon](https://github.com/horizon-rust/horizon), a community rewrite of Minecraft in Rust. It adapts Horizon to the console's screen, controls, Mali-G31 GPU and 1 GB of RAM.
 
 > **The game is not included.** You need to own Minecraft: Java Edition. The release comes with a converter that reads **your** copy, on your computer, and prepares it for the console.
 
 ## What you need
 
-- An **R36H running dArkOSen**, with PortMaster. This is the only tested combination. ArkOS and other older systems will probably not open the game (it needs glibc 2.39 or newer).
+- An **R36S, R36H** or similar handheld with the RK3326 chip, running **dArkOS** or dArkOSen, with PortMaster. It is developed and tested on an R36H with dArkOSen, and R36S users report that it works very well. ArkOS and other older systems will probably not open the game (it needs glibc 2.39 or newer).
 - A **Windows or Linux** computer (64-bit).
 - **Minecraft: Java Edition 26.3** installed on it, through the official launcher, PrismLauncher or PolyMC. It must be exactly 26.3.
 - About 1.5 GB free on the computer and 1 GB on the SD card.
