@@ -110,7 +110,7 @@ fn merged_faces_show_every_block_as_its_own_face_did() {
     solid[last].light = 0x70;
     tints.push(0);
     let before = solid.clone();
-    merge_solid(&mut solid, &mut tints);
+    merge_solid(&mut solid, &mut tints, true);
     let quads = solid.len() / 4;
     assert_eq!(tints.len(), quads);
     assert!(quads * 4 < before.len() / 4, "{} quads from {}", quads, before.len() / 4);
@@ -132,6 +132,63 @@ fn merged_faces_show_every_block_as_its_own_face_did() {
             assert_eq!((w.0, w.1, w.2, w.3), (d.0, d.1, d.2, d.3), "{pos:?}");
             for k in 0..2 {
                 assert!((w.4[k] - d.4[k]).abs() < 1e-4, "{pos:?}: {:?} shown as {:?}", w.4, d.4);
+            }
+        }
+    }
+}
+
+/// A stalk's narrow sides off the grid, up a whole section with a change of light on the way,
+/// and vines' two sides on one plane: strips that show the same at every point.
+#[test]
+fn narrow_faces_merge_upwards() {
+    let mut solid = Vec::new();
+    let strip = |out: &mut Vec<TerrainVertex>, axis: usize, plane: f32, from: f32, wide: f32, y: u8, up: bool, u: [u16; 2], light: u16| {
+        let mut corners = [(0u8, 1u8), (0, 0), (1, 0), (1, 1)];
+        if up {
+            corners.reverse();
+        }
+        for (across, high) in corners {
+            let mut pos = [0.0, f32::from(y + high), 0.0];
+            pos[axis] = plane;
+            pos[2 - axis] = from + f32::from(across) * wide;
+            out.push(TerrainVertex {
+                pos,
+                uv: [u[usize::from(across)], u16::from(1 - high) * 32768],
+                layer: 0x8005,
+                light,
+                color: 0xff80_8080,
+            });
+        }
+    };
+    for y in 0..16u8 {
+        let light = if y < 5 { 0x40 } else { 0xf0 };
+        for (axis, plane, up) in [(0, 3.3, false), (0, 3.4875, true), (2, 5.3, false), (2, 5.4875, true)] {
+            let from = if axis == 0 { 5.3 } else { 3.3 };
+            strip(&mut solid, axis, plane, from, 0.1875, y, up, [0, 6144], light);
+        }
+        // Vines: whole blocks wide, both ways on one plane.
+        for up in [false, true] {
+            strip(&mut solid, 2, 9.05, 4.0, 1.0, y, up, [0, 32768], 0x90);
+        }
+    }
+    let before = solid.clone();
+    merge_solid(&mut solid, &mut Vec::new(), true);
+    // Four sides of 5 + 8 + 3 blocks, two of 8 + 8.
+    assert_eq!(solid.len() / 4, 4 * 3 + 2 * 2);
+    for q in before.chunks_exact(4) {
+        let axis = [0, 2].into_iter().find(|&i| q.iter().all(|v| v.pos[i] == q[0].pos[i])).unwrap();
+        let lo = |i: usize| q.iter().map(|v| v.pos[i]).fold(f32::INFINITY, f32::min);
+        for (s, t) in [(0.05, 0.2), (0.1, 0.5), (0.15, 0.9)] {
+            let mut pos = q[0].pos;
+            pos[2 - axis] = lo(2 - axis) + s;
+            pos[1] = lo(1) + t;
+            let wanted = at(q, axis, pos)[0];
+            let shown = at(&solid, axis, pos);
+            let d = shown.iter().find(|x| x.0 == wanted.0).unwrap();
+            assert_eq!(shown.iter().filter(|x| x.0 == wanted.0).count(), 1);
+            assert_eq!((wanted.1, wanted.2, wanted.3), (d.1, d.2, d.3), "{pos:?}");
+            for k in 0..2 {
+                assert!((wanted.4[k] - d.4[k]).abs() < 1e-3, "{pos:?}: {wanted:?} shown as {d:?}");
             }
         }
     }

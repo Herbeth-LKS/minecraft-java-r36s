@@ -14,7 +14,7 @@ maxAnisotropyBit:2
 textureFiltering:0
 maxFps:60
 improvedTransparency:false
-mipmapLevels:0
+mipmapLevels:1
 particles:2
 renderClouds:"false"
 cloudRange:32

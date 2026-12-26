@@ -406,7 +406,7 @@ fn merged(scene: &[TerrainVertex]) -> Vec<TerrainVertex> {
     }
     let mut out = Vec::new();
     for (at, mut solid) in sections {
-        crate::mesher::merge::merge_solid(&mut solid, &mut Vec::new());
+        crate::mesher::merge::merge_solid(&mut solid, &mut Vec::new(), true);
         out.extend(solid.iter().map(|v| TerrainVertex {
             pos: [0, 1, 2].map(|i| v.pos[i] + at[i] as f32),
             ..*v

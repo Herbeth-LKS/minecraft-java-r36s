@@ -42,9 +42,16 @@ const TERRAIN_ATTRIBUTES: [wgpu::VertexAttribute; 5] =
 
 /// entity.wgsl after the OverlayTexture constants it reads.
 fn entity_shader() -> String {
-    world_warp::with_warp(
+    let source = world_warp::with_warp(
         &(crate::overlay::wgsl_constants() + wgsl_prefix::HDR_LIGHT + include_str!("entity.wgsl")),
-    )
+    );
+    // `HORIZON_ENTITY_SMOOTH=1`: models take five samples of their texture a pixel.
+    static SMOOTH: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("HORIZON_ENTITY_SMOOTH").is_ok_and(|v| v == "1"));
+    if !*SMOOTH {
+        return source;
+    }
+    source.replace("const ENTITY_SMOOTH: bool = false;", "const ENTITY_SMOOTH: bool = true;")
 }
 
 fn no_pack_hdr_gain(layered: bool, pack: bool, world: bool) -> bool {
@@ -20492,6 +20499,10 @@ pub fn take_shown(out: &mut Vec<std::time::Instant>, wait: std::time::Duration) 
     #[cfg(any(target_os = "macos", target_family = "wasm"))]
     let _ = (out, wait);
 }
+
+/// The GL backend's steps, for the recording of a whole run (`HORIZON_METRICS`).
+#[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+pub use wgpu_hal::gles::{MetricsEvent, monotonic_ns, record_metrics, take_metrics};
 
 /// Whether a loading screen of the display's own hides the game's frames (KMS, the R36H port):
 /// what the game draws then nobody sees.

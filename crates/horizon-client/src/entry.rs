@@ -39,6 +39,7 @@ pub fn prepare() -> Startup {
     let Some(options) = options else {
         std::process::exit(0);
     };
+    horizon_threads::quiet_cores::start();
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let capture = horizon_mod_package::holder::acquire(&launch);
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -135,6 +136,7 @@ pub fn start<G>(
     // The text crates ship (`horizon_hooks::lang`), loaded with the game's own languages.
     horizon_client::lang::install_crate_files(horizon_hooks::lang::engine::all());
     horizon_client::spans::startup::init(started);
+    horizon_client::metrics::init(started);
     logging::set_game_home(launch.context.home.clone());
     let is_convert = launch
         .rest

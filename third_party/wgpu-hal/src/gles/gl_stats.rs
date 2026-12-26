@@ -109,13 +109,20 @@ pub(super) struct Timer(Option<(Part, Instant)>);
 impl Drop for Timer {
     fn drop(&mut self) {
         if let Some((part, start)) = self.0 {
+            if !per_command(part) && super::metrics::on() {
+                super::metrics::step(NAMES[part as usize], start, Instant::now());
+            }
             NANOS[part as usize].fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     }
 }
 
 pub(super) fn time(part: Part) -> Timer {
-    let on = every().is_some() && (!per_command(part) || SAMPLING.load(Ordering::Relaxed));
+    let on = if per_command(part) {
+        every().is_some() && SAMPLING.load(Ordering::Relaxed)
+    } else {
+        every().is_some() || super::metrics::on()
+    };
     Timer(on.then(|| (part, Instant::now())))
 }
 
@@ -175,6 +182,7 @@ pub(super) fn count(what: Count, n: u64) {
 
 /// A frame was presented: logs the summary once the interval has passed.
 pub(super) fn frame() {
+    super::metrics::frame();
     let Some(every) = every() else {
         return;
     };

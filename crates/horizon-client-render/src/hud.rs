@@ -31,6 +31,7 @@ mod model_reducing;
 mod pack_text;
 mod patches;
 pub mod pictures;
+mod skyline;
 pub(crate) mod sprite_modifiers;
 mod tint;
 pub use tint::{multiply_abgr, rgba};
@@ -1277,7 +1278,11 @@ impl HudAtlas {
             ));
         }
         // The on-screen keyboard's text and corner masks (ui_theme), rasterized at run time.
-        images.push(("horizon/ui-text".into(), 2048, 1024, Vec::new()));
+        // Nothing draws from it now; a device short of memory (`HORIZON_ATLAS_MAX`) needs its
+        // 2 Mi texels, or the mobs' textures are halved to fit (`layout_halving`).
+        if env_atlas_max().is_none() {
+            images.push(("horizon/ui-text".into(), 2048, 1024, Vec::new()));
+        }
     }
     /// Only the font's metrics, for a game that draws nothing (the
     /// integrated or dedicated server): text measures as with the full atlas,
@@ -1423,6 +1428,13 @@ impl HudAtlas {
             if wide_enough {
                 for first_fit in [false, true] {
                     let (placements, glyph_region) = Self::shelves(images, width, first_fit);
+                    if glyph_region + GLYPH_ROWS <= max {
+                        return Ok((width, placements, glyph_region));
+                    }
+                }
+                // The last width there is: packed tighter rather than have textures halved.
+                if width >= max {
+                    let (placements, glyph_region) = skyline::place(images, width);
                     if glyph_region + GLYPH_ROWS <= max {
                         return Ok((width, placements, glyph_region));
                     }

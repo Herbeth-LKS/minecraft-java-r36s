@@ -11050,6 +11050,7 @@ impl Game<'_> {
                     // are not one a refresh.
                     let full_rate =
                         !exporting && self.title.is_none() && self.display_clock.full_rate;
+                    horizon_threads::quiet_cores::playing(full_rate && self.player.is_some());
                     let wall = self.display_clock.begin(now, wall, full_rate);
                     let step = match self.export_begin_frame() {
                         Ok(step) => step,
@@ -11218,6 +11219,33 @@ impl Game<'_> {
                                 ]);
                                 self.frame_stats
                                     .record_block_entities(r.static_block_entity_frame_stats());
+                                if horizon_client::metrics::on() {
+                                    let at = self.player.as_ref().map_or([0.0; 3], |p| {
+                                        [p.position.x, p.position.y, p.position.z]
+                                    });
+                                    let flag = |on: bool| f32::from(u8::from(on));
+                                    horizon_client::metrics::frame(
+                                        horizon_client::metrics::Frame {
+                                            begun: now,
+                                            interval_ms: presented_elapsed.map_or(0.0, ms),
+                                            cpu_ms: ms(cpu),
+                                            wait_ms: ms(r.last_wait),
+                                            update_ms: ms(updated - now),
+                                            tick_ms: ms(ticked - updated),
+                                            encode_ms: ms(render),
+                                            drawn_sections: r.drawn_sections as f32,
+                                            chunks: self.world.chunks.len() as f32,
+                                            in_world: flag(self.title.is_none()),
+                                            playing: flag(self.screen == Screen::Playing),
+                                            fps_limit: framerate_limit.value as f32,
+                                            yaw: self.yaw,
+                                            pitch: self.pitch,
+                                            x: at[0] as f32,
+                                            y: at[1] as f32,
+                                            z: at[2] as f32,
+                                        },
+                                    );
+                                }
                             }
                         }
                         self.frame_stats.record_gpu(&r.gpu_times);

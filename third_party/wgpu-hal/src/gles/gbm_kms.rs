@@ -17,6 +17,7 @@ use std::os::fd::RawFd;
 use hashbrown::HashMap;
 
 pub(super) mod fenced;
+pub(super) mod turn;
 
 pub(super) const EGL_PLATFORM_GBM_KHR: u32 = 0x31D7;
 
@@ -514,6 +515,7 @@ impl KmsDisplay {
                 pitch: width * 4,
                 width,
                 height,
+                turn: self.turn(),
             };
             let base = first_picture(&pixels);
             // `WGPU_KMS_SPLASH_DUMP=<file>`: the last picture's raw pixels, for a test to look at.
@@ -559,6 +561,7 @@ impl KmsDisplay {
                 pitch: dumb.pitch as usize,
                 width,
                 height,
+                turn: self.turn(),
             };
             let unmap = |pixels: Pixels| unsafe {
                 munmap(pixels.mem.cast(), pixels.len);
@@ -610,6 +613,47 @@ impl KmsDisplay {
             u32::from(self.output.mode.hdisplay),
             u32::from(self.output.mode.vdisplay),
         )
+    }
+
+    /// How the game's picture turns on the panel (`KMS_ROTATE`).
+    pub(super) fn turn(&self) -> turn::Turn {
+        let (w, h) = self.size();
+        turn::Turn::wanted(w, h)
+    }
+
+    /// `WGPU_KMS_PRESENT_DUMP=<file>`, on a simulated screen: the last frame's raw pixels, the
+    /// screen's top row first, for a test to look at. `None` is the window's own framebuffer,
+    /// whose first row is the bottom one.
+    pub(super) fn dump(&self, gl: &glow::Context, framebuffer: Option<glow::Framebuffer>) {
+        use glow::HasContext as _;
+        if !self.simulated {
+            return;
+        }
+        let Some(path) = std::env::var_os("WGPU_KMS_PRESENT_DUMP") else {
+            return;
+        };
+        let (w, h) = self.size();
+        let mut pixels = alloc::vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, framebuffer);
+            // The game's own readbacks leave their row length, longer than a turned screen's.
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.read_pixels(
+                0,
+                0,
+                w as i32,
+                h as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixels)),
+            );
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        }
+        if framebuffer.is_none() {
+            let rows: Vec<&[u8]> = pixels.chunks((w * 4) as usize).rev().collect();
+            pixels = rows.concat();
+        }
+        let _ = std::fs::write(path, pixels);
     }
 
     /// A GBM surface EGL can render into and the screen can show. `format` is the EGL config's
@@ -867,11 +911,17 @@ impl KmsDisplay {
     fn drain_flip(&self) {
         unsafe extern "C" fn flipped(
             _fd: ffi::c_int,
-            _sequence: ffi::c_uint,
-            _sec: ffi::c_uint,
-            _usec: ffi::c_uint,
+            sequence: ffi::c_uint,
+            sec: ffi::c_uint,
+            usec: ffi::c_uint,
             _user: *mut ffi::c_void,
         ) {
+            // The vblank the frame came up at, by its number and by the kernel's clock.
+            super::metrics::moment(
+                "flip",
+                u64::from(sec) * 1_000_000_000 + u64::from(usec) * 1000,
+                u64::from(sequence),
+            );
         }
         let mut in_flight = self.lock_in_flight();
         let Some(serial) = *in_flight else {

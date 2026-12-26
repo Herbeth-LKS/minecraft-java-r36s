@@ -15,6 +15,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use super::gbm_kms::turn::Turn;
+
 mod art;
 use art::{Log, Canvas, BANDS, H, W};
 
@@ -28,6 +30,8 @@ pub(super) struct Pixels {
     pub(super) pitch: usize,
     pub(super) width: usize,
     pub(super) height: usize,
+    /// How the picture turns on the screen.
+    pub(super) turn: Turn,
 }
 
 unsafe impl Send for Pixels {}
@@ -35,6 +39,9 @@ unsafe impl Send for Pixels {}
 impl Pixels {
     /// Copies the picture's rows `y0..y1`, centred; a smaller screen crops it.
     fn copy(&self, t: &Canvas, y0: usize, y1: usize) {
+        if self.turn != Turn::None {
+            return self.copy_turned(t, y0, y1);
+        }
         let (ox, oy) = (self.width.saturating_sub(W) / 2, self.height.saturating_sub(H) / 2);
         let w = W.min(self.width);
         for y in y0..y1.min(H) {
@@ -46,6 +53,30 @@ impl Pixels {
             // In bounds by the check above, and only this thread writes the mapping.
             unsafe {
                 core::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), self.mem.add(start), w * 4);
+            }
+        }
+    }
+}
+
+impl Pixels {
+    /// `copy` on a screen mounted sideways. The whole picture's edges are stretched over what
+    /// is left of the screen around it.
+    fn copy_turned(&self, t: &Canvas, y0: usize, y1: usize) {
+        let whole = y1 >= H;
+        // The screen as the player sees it, and where the picture goes there.
+        let (w, h) = self.turn.size(self.width as u32, self.height as u32);
+        let (w, h) = (w as usize, h as usize);
+        let (ox, oy) = (w.saturating_sub(W) / 2, h.saturating_sub(H) / 2);
+        for y in 0..self.height {
+            for x in 0..self.width {
+                let (px, py) = self.turn.source(x, y, w, h);
+                let inside = px >= ox && px < ox + W && py >= oy + y0 && py < oy + y1;
+                let at = y * self.pitch + x * 4;
+                if (whole || inside) && at + 4 <= self.len {
+                    let (cx, cy) = (px.saturating_sub(ox).min(W - 1), py.saturating_sub(oy).min(H - 1));
+                    // In bounds by the check above, and only this thread writes the mapping.
+                    unsafe { self.mem.add(at).cast::<u32>().write(t.px[cy * W + cx]) };
+                }
             }
         }
     }

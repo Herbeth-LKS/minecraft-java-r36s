@@ -1217,6 +1217,9 @@ pub struct Swapchain {
     kms: KmsSlot,
     framebuffer: glow::Framebuffer,
     renderbuffer: glow::Renderbuffer,
+    /// The game's picture and what turns it, on a screen mounted sideways.
+    #[cfg(target_os = "linux")]
+    turned: Option<super::gbm_kms::turn::Turned>,
     /// Extent because the window lies
     extent: wgt::Extent3d,
     format: wgt::TextureFormat,
@@ -1313,29 +1316,44 @@ impl Surface {
             unsafe { gl.disable(glow::FRAMEBUFFER_SRGB) };
         }
 
+        #[cfg(target_os = "linux")]
+        let turned = sc.turned.as_ref();
+        #[cfg(not(target_os = "linux"))]
+        let turned: Option<&()> = None;
+        #[cfg(target_os = "linux")]
+        if let Some(turned) = turned {
+            turned.draw(&gl, None);
+        }
+
         // Note the Y-flipping here. GL's presentation is not flipped,
         // but main rendering is. Therefore, we Y-flip the output positions
         // in the shader, and also this blit.
-        unsafe {
-            gl.blit_framebuffer(
-                0,
-                sc.extent.height as i32,
-                sc.extent.width as i32,
-                0,
-                0,
-                0,
-                sc.extent.width as i32,
-                sc.extent.height as i32,
-                glow::COLOR_BUFFER_BIT,
-                glow::NEAREST,
-            )
-        };
+        if turned.is_none() {
+            unsafe {
+                gl.blit_framebuffer(
+                    0,
+                    sc.extent.height as i32,
+                    sc.extent.width as i32,
+                    0,
+                    0,
+                    0,
+                    sc.extent.width as i32,
+                    sc.extent.height as i32,
+                    glow::COLOR_BUFFER_BIT,
+                    glow::NEAREST,
+                )
+            };
+        }
 
         if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
             unsafe { gl.enable(glow::FRAMEBUFFER_SRGB) };
         }
 
         unsafe { gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None) };
+        #[cfg(target_os = "linux")]
+        if let Some(kms) = &self.wsi.kms {
+            kms.dump(&gl, None);
+        }
 
         #[cfg(not(target_family = "wasm"))]
         if super::gl_stats::finish_before_swap() {
@@ -1344,7 +1362,7 @@ impl Surface {
         }
 
         match self.swap_buffers_with_damage {
-            Some(swap_with_damage) if !damage_rects.is_empty() => {
+            Some(swap_with_damage) if !damage_rects.is_empty() && turned.is_none() => {
                 // EGL uses a bottom-left origin.
                 let rects = damage_rects
                     .iter()
@@ -1419,6 +1437,8 @@ impl Surface {
         if !kms_sc.fenced_tried {
             kms_sc.fenced_tried = true;
             let get = |name: &str| self.egl.instance.get_proc_address(name);
+            // The game cannot draw to the screen's images itself when they are turned.
+            let images = images.copied_to(sc.turned.is_some());
             let made = super::gbm_kms::fenced::Fenced::new(
                 kms,
                 kms_sc,
@@ -1442,6 +1462,14 @@ impl Surface {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
             if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
                 gl.disable(glow::FRAMEBUFFER_SRGB);
+            }
+            if let Some(turned) = &sc.turned {
+                turned.draw(gl, Some(target));
+                gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+                if !matches!(self.srgb_kind, SrgbFrameBufferKind::None) {
+                    gl.enable(glow::FRAMEBUFFER_SRGB);
+                }
+                return;
             }
             // Not flipped as the window's blit is: an image's first row is the screen's top one,
             // as wgpu's textures are.
@@ -1467,6 +1495,10 @@ impl Surface {
             Some(sc) => {
                 unsafe { gl.delete_renderbuffer(sc.renderbuffer) };
                 unsafe { gl.delete_framebuffer(sc.framebuffer) };
+                #[cfg(target_os = "linux")]
+                if let Some(turned) = sc.turned {
+                    turned.destroy(gl);
+                }
                 Some((sc.surface, sc.wl_window, sc.kms))
             }
             None => None,
@@ -1560,10 +1592,12 @@ impl crate::Surface for Surface {
                                 khronos_egl::NATIVE_VISUAL_ID,
                             )
                             .unwrap_or(0);
+                        let (width, height) =
+                            kms.turn().size(config.extent.width, config.extent.height);
                         let kms_sc = kms
                             .create_swapchain(
-                                config.extent.width,
-                                config.extent.height,
+                                width,
+                                height,
                                 visual as u32,
                             )
                             .map_err(|e| {
@@ -1684,6 +1718,26 @@ impl crate::Surface for Surface {
         };
 
         let format_desc = device.shared.describe_texture_format(config.format);
+        #[cfg(target_os = "linux")]
+        let turned = match self.wsi.kms.as_ref().map(|kms| kms.turn()) {
+            None | Some(super::gbm_kms::turn::Turn::None) => None,
+            Some(turn) => {
+                let made = super::gbm_kms::turn::Turned::new(
+                    &device.shared.context.lock(),
+                    turn,
+                    config.extent.width,
+                    config.extent.height,
+                    format_desc.internal,
+                    config.format.has_srgb_suffix(),
+                );
+                let turned = made.map_err(|e| {
+                    log::error!("KMS: {e}");
+                    crate::SurfaceError::Other("the picture cannot be turned for the screen")
+                })?;
+                log::info!("KMS: the picture is turned for the screen: {turn:?}");
+                Some(turned)
+            }
+        };
         let (renderbuffer, framebuffer) = {
             let gl = &device.shared.context.lock();
             let renderbuffer = unsafe { gl.create_renderbuffer() }.map_err(|error| {
@@ -1754,6 +1808,8 @@ impl crate::Surface for Surface {
             kms: kms_slot,
             renderbuffer,
             framebuffer,
+            #[cfg(target_os = "linux")]
+            turned,
             extent: config.extent,
             format: config.format,
             format_desc,
@@ -1801,6 +1857,13 @@ impl crate::Surface for Surface {
             "Surface has no swap-chain configured",
         ))?;
         let renderbuffer = sc.renderbuffer;
+        #[cfg(target_os = "linux")]
+        let turned = sc.turned.as_ref().map(|t| super::TextureInner::Texture {
+            raw: t.texture,
+            target: glow::TEXTURE_2D,
+        });
+        #[cfg(not(target_os = "linux"))]
+        let turned = None;
         // The screen's own image, with `fence-direct`.
         #[cfg(target_os = "linux")]
         let renderbuffer = match &sc.kms {
@@ -1813,7 +1876,7 @@ impl crate::Surface for Surface {
             _ => renderbuffer,
         };
         let texture = super::Texture {
-            inner: super::TextureInner::Renderbuffer { raw: renderbuffer },
+            inner: turned.unwrap_or(super::TextureInner::Renderbuffer { raw: renderbuffer }),
             drop_guard: None,
             array_layer_count: 1,
             mip_level_count: 1,

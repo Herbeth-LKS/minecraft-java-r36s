@@ -60,7 +60,11 @@ pub(super) fn mesh_section(
         && mesh.solid_looks.is_empty()
         && !crate::mesher::packed::packing()
     {
-        crate::mesher::merge::merge_solid(&mut mesh.solid, &mut mesh.solid_tints);
+        crate::mesher::merge::merge_solid(
+            &mut mesh.solid,
+            &mut mesh.solid_tints,
+            crate::mesher::merge::strips(),
+        );
     }
     mesh.sort_solid();
     *faces = Some((context.tables.clone(), mesher.visibility));

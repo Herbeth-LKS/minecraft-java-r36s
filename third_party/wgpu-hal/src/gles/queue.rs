@@ -204,9 +204,73 @@ impl super::Queue {
         }
     }
 
-    unsafe fn reset_state(&self, gl: &glow::Context) {
+    /// What `gl_pass_join` needs to know of a command.
+    #[cfg(not(target_family = "wasm"))]
+    fn join_step(command: &C) -> super::gl_pass_join::Step {
+        use super::gl_pass_join::Step;
+        match *command {
+            C::ResetFramebuffer { is_default: false } => Step::Begin,
+            C::BindAttachment {
+                attachment,
+                ref view,
+                depth_slice: None,
+                sample_count: 1,
+            } => {
+                let (kind, name) = match view.inner {
+                    super::TextureInner::Renderbuffer { raw } => (0, raw.0.get()),
+                    super::TextureInner::Texture { raw, .. } => (1, raw.0.get()),
+                    _ => return Step::Apart,
+                };
+                match attachment {
+                    glow::COLOR_ATTACHMENT0 if kind == 0 => Step::Color(name),
+                    glow::DEPTH_ATTACHMENT => {
+                        Step::Depth([kind, name, view.mip_levels.start, view.array_layers.start])
+                    }
+                    _ => Step::Apart,
+                }
+            }
+            C::SetDrawColorBuffers(n) => Step::Buffers(n),
+            C::ClearColorF { .. } => Step::ClearColor,
+            C::ClearDepth(to) => Step::ClearDepth(to),
+            C::InvalidateAttachments(ref list) if list[..] == [glow::DEPTH_ATTACHMENT] => {
+                Step::DropDepth
+            }
+            C::Draw { .. } | C::DrawIndexed { .. } => Step::Draw,
+            C::GpuTimeBegin(_) => Step::TimeBegin,
+            C::GpuTimeEnd => Step::TimeEnd,
+            C::SetIndexBuffer(..)
+            | C::SetViewport { .. }
+            | C::SetScissor(..)
+            | C::SetStencilFunc { .. }
+            | C::SetStencilOps { .. }
+            | C::SetDepth(..)
+            | C::SetDepthBias(..)
+            | C::ConfigureDepthStencil(..)
+            | C::SetAlphaToCoverage(..)
+            | C::SetVertexAttribute { .. }
+            | C::UnsetVertexAttribute(..)
+            | C::SetVertexBuffer { .. }
+            | C::SetProgram(..)
+            | C::SetPrimitive(..)
+            | C::SetBlendConstant(..)
+            | C::SetColorTarget { .. }
+            | C::BindBuffer { .. }
+            | C::BindSampler(..)
+            | C::BindTexture { .. }
+            | C::InsertDebugMarker(..)
+            | C::PushDebugGroup(..)
+            | C::PopDebugGroup
+            | C::SetImmediates { .. }
+            | C::SetClipDistances { .. } => Step::Other,
+            _ => Step::Apart,
+        }
+    }
+
+    unsafe fn reset_state(&self, gl: &glow::Context, keep_framebuffer: bool) {
         unsafe { gl.use_program(None) };
-        unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+        if !keep_framebuffer {
+            unsafe { gl.bind_framebuffer(glow::FRAMEBUFFER, None) };
+        }
         unsafe { gl.disable(glow::DEPTH_TEST) };
         unsafe { gl.disable(glow::STENCIL_TEST) };
         unsafe { gl.disable(glow::SCISSOR_TEST) };
@@ -221,6 +285,20 @@ impl super::Queue {
         unsafe { gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, None) };
         let mut current_index_buffer = self.current_index_buffer.lock();
         *current_index_buffer = None;
+    }
+
+    /// What a pass's beginning does besides its framebuffer, for one that goes on in the
+    /// framebuffer of the pass before (`gl_pass_join`).
+    #[cfg(not(target_family = "wasm"))]
+    unsafe fn go_on(&self, gl: &glow::Context) {
+        unsafe {
+            gl.color_mask(true, true, true, true);
+            gl.depth_mask(true);
+            gl.stencil_mask(!0);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::STENCIL_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+        }
     }
 
     unsafe fn set_attachment(
@@ -2140,6 +2218,19 @@ impl crate::Queue for super::Queue {
         #[cfg(not(target_family = "wasm"))]
         let _submit = super::gl_trace::step(|| alloc::format!("submit {} command buffer(s), signal {signal_value}", command_buffers.len()));
         let gl = &shared.context.lock();
+        // Passes that go on in the framebuffer of the one before (`gl_pass_join`), by the
+        // place of their commands in the whole submission.
+        #[cfg(not(target_family = "wasm"))]
+        let plan = match super::gl_pass_join::on() {
+            true => super::gl_pass_join::plan(
+                (command_buffers.iter())
+                    .flat_map(|b| b.commands.iter())
+                    .map(Self::join_step),
+            ),
+            false => Default::default(),
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let (mut acts, mut place) = (plan.acts.as_slice(), 0usize);
         for cmd_buf in command_buffers.iter() {
             // The command encoder assumes a default state when encoding the command buffer.
             // Always reset the state between command_buffers to reflect this assumption. Do
@@ -2150,7 +2241,11 @@ impl crate::Queue for super::Queue {
             // changes any GL state; the next non-empty command buffer still resets the
             // state before running its own commands.
             if !cmd_buf.commands.is_empty() {
-                unsafe { self.reset_state(gl) };
+                #[cfg(not(target_family = "wasm"))]
+                let keep_framebuffer = plan.inside(place);
+                #[cfg(target_family = "wasm")]
+                let keep_framebuffer = false;
+                unsafe { self.reset_state(gl, keep_framebuffer) };
             }
             let draws_now = cmd_buf.commands.iter().any(|c| {
                 matches!(
@@ -2192,6 +2287,30 @@ impl crate::Queue for super::Queue {
                         _ => {}
                     }
                 }
+                if super::metrics::on() {
+                    use super::metrics::{count, Total};
+                    count(Total::Draws, draws);
+                    count(Total::TextureUploads, uploads);
+                    for command in cmd_buf.commands.iter() {
+                        match *command {
+                            C::Draw {
+                                vertex_count: n,
+                                instance_count,
+                                ..
+                            }
+                            | C::DrawIndexed {
+                                index_count: n,
+                                instance_count,
+                                ..
+                            } => count(Total::Vertices, u64::from(n) * u64::from(instance_count)),
+                            C::CopyBufferToBuffer { copy, .. } => {
+                                count(Total::BufferCopies, 1);
+                                count(Total::BufferCopyBytes, copy.size.get());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 super::gl_stats::count(super::gl_stats::Count::Draws, draws);
                 super::gl_stats::count(super::gl_stats::Count::Uploads, uploads);
             }
@@ -2200,6 +2319,25 @@ impl crate::Queue for super::Queue {
             #[cfg(not(target_family = "wasm"))]
             let mut run = 0;
             for command in cmd_buf.commands.iter() {
+                #[cfg(not(target_family = "wasm"))]
+                let after = {
+                    use super::gl_pass_join::Act;
+                    let count = acts.iter().take_while(|a| a.0 == place).count();
+                    let (now, rest) = acts.split_at(count);
+                    acts = rest;
+                    place += 1;
+                    match now.first() {
+                        Some((_, Act::Skip)) => continue,
+                        Some((_, Act::GoOn)) => {
+                            // It is told of the state starting over.
+                            let _ = repeats.left(command);
+                            unsafe { self.go_on(gl) };
+                            super::metrics::count(super::metrics::Total::PassesJoined, 1);
+                            continue;
+                        }
+                        _ => now,
+                    }
+                };
                 #[cfg(not(target_family = "wasm"))]
                 match repeats.left(command) {
                     super::gl_repeats::Left::All => {}
@@ -2273,10 +2411,44 @@ impl crate::Queue for super::Queue {
                     _ => super::gl_stats::Part::CmdState,
                 });
                 unsafe { self.process(gl, command, &cmd_buf.data_bytes, &cmd_buf.queries) };
+                #[cfg(not(target_family = "wasm"))]
+                for (_, act) in after {
+                    use super::gl_pass_join::Act;
+                    let run = |c: &C| unsafe {
+                        self.process(gl, c, &cmd_buf.data_bytes, &cmd_buf.queries)
+                    };
+                    match *act {
+                        Act::Attach(at) => {
+                            let mut commands =
+                                command_buffers.iter().flat_map(|b| b.commands.iter());
+                            run(commands.nth(at).unwrap());
+                        }
+                        Act::Clear(to) => {
+                            // The pass's own state has the scissor on the whole image already.
+                            run(&C::ClearDepth(to))
+                        }
+                        Act::Drop => unsafe {
+                            if (self.shared.private_caps)
+                                .contains(PrivateCapabilities::INVALIDATE_FRAMEBUFFER)
+                            {
+                                gl.invalidate_framebuffer(
+                                    glow::DRAW_FRAMEBUFFER,
+                                    &[glow::DEPTH_ATTACHMENT],
+                                )
+                            }
+                        },
+                        Act::Skip | Act::GoOn => {}
+                    }
+                }
             }
 
             #[cfg(not(target_family = "wasm"))]
             {
+                super::metrics::count(super::metrics::Total::Commands, run);
+                super::metrics::count(
+                    super::metrics::Total::Skipped,
+                    cmd_buf.commands.len() as u64 - run,
+                );
                 super::gl_stats::count(super::gl_stats::Count::Commands, run);
                 super::gl_stats::count(
                     super::gl_stats::Count::Skipped,

@@ -30,6 +30,7 @@ use std::{
 
 mod decode;
 mod fx;
+mod pieces;
 mod reverb;
 #[cfg(test)]
 use decode::CACHE_BYTES;
@@ -600,6 +601,8 @@ impl Default for StreamBudget {
 enum StreamState {
     Decoding { _pending: Arc<()> },
     Loaded { _pcm: StreamPcm },
+    /// Decoded while it plays.
+    Pieces(pieces::Pieces),
 }
 
 /// Accounts for PCM capacity from before a decoder grows its buffer until the
@@ -710,6 +713,8 @@ struct StreamDecode {
     mixer: Arc<Mutex<Mixer>>,
     channel: Option<ChannelId>,
     pending: Weak<()>,
+    /// It still has its worker slot.
+    worker: bool,
 }
 
 impl StreamDecode {
@@ -719,6 +724,33 @@ impl StreamDecode {
             self.cancelled()
         });
         self.finish(samples.map(|(s, r, c)| ((Arc::new(s), r, c), pcm)), looping);
+    }
+
+    /// [`run`](Self::run), decoding while it plays. Its worker slot is for the start only, where
+    /// it works without a pause; after that a second of music costs it a few milliseconds.
+    fn run_pieces(mut self, source: &ResourceSource, path: &str) {
+        let pending = self.pending.clone();
+        let _ = decode::decode_pieces(
+            source,
+            path,
+            DecodeLimits::STREAM,
+            || pending.strong_count() == 0,
+            |samples, pieces| {
+                if let Some(channel) = self.channel.take()
+                    && let Ok(mut m) = self.mixer.lock()
+                {
+                    let stream = Some(StreamState::Pieces(pieces));
+                    m.attach_at(channel, Some(samples), false, 0, stream);
+                }
+                self.leave();
+            },
+        );
+    }
+
+    fn leave(&mut self) {
+        if std::mem::take(&mut self.worker) {
+            self.budget.workers.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
     fn cancelled(&self) -> bool {
@@ -740,7 +772,7 @@ impl StreamDecode {
 impl Drop for StreamDecode {
     fn drop(&mut self) {
         self.finish(None, false);
-        self.budget.workers.fetch_sub(1, Ordering::Relaxed);
+        self.leave();
     }
 }
 /// The open output stream. A build without the `audio` feature (the server build, which must not
@@ -1144,6 +1176,7 @@ impl MixerBackend {
             mixer: self.mixer.clone(),
             channel: Some(channel),
             pending: weak,
+            worker: true,
         })
     }
 }
@@ -1317,10 +1350,20 @@ impl Backend for MixerBackend {
                 let (namespace, path) = sound.path();
                 let path = format!("assets/{namespace}/{path}");
                 let root = self.root.clone();
+                // One that repeats does so from its first sample: it is kept whole.
+                let mut repeats = looping;
+                self.with(channel, |c| repeats |= c.looping);
+                let in_pieces = pieces::on() && !repeats;
                 // A failed spawn drops the captured job, refusing its channel.
                 let _ = std::thread::Builder::new()
                     .name("sound stream decoder".into())
-                    .spawn(move || job.run(&root, &path, looping));
+                    .spawn(move || {
+                        if in_pieces {
+                            job.run_pieces(&root, &path);
+                        } else {
+                            job.run(&root, &path, looping);
+                        }
+                    });
             }
             return;
         }
@@ -1722,6 +1765,7 @@ fn mix_block(
     for c in mixer.channels.values_mut() {
         let Channel {
             samples,
+            stream,
             position,
             state,
             gain: ch_gain,
@@ -1743,10 +1787,18 @@ fn mix_block(
         if *state != State::Playing {
             continue;
         }
-        let Some((samples, source_rate, source_channels)) = samples.as_ref() else {
+        let Some((samples, source_rate, source_channels)) = samples.as_mut() else {
             continue;
         };
         let source_channels = *source_channels as usize;
+        if let Some(StreamState::Pieces(pieces)) = stream {
+            let step = f64::from(*source_rate) / f64::from(rate) * f64::from(pitch.max(0.0));
+            let step = played.map_or(step, |p| step.max(p.step));
+            let needed = step * buffer_frames as f64;
+            if !pieces.advance(samples, source_channels, position, needed) {
+                continue;
+            }
+        }
         // OpenAL plays a multi-channel buffer direct: no panning and no distance attenuation
         // (`CalcVoiceParams`' non-spatialized path, vanilla's HRTF-off stereo context). Vanilla's
         // music and records are stereo. A mono buffer is the positional one.

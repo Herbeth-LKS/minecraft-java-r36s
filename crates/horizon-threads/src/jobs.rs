@@ -926,6 +926,7 @@ fn work(inner: &Arc<Inner>, worker: usize) {
         }
         if let Choice::Job(entry, far, more) = choice {
             crate::server_core::leave_reserved();
+            crate::quiet_cores::settle();
             if released {
                 inner.released.fetch_sub(1, Ordering::Relaxed);
                 released = false;

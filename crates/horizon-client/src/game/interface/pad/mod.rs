@@ -1052,6 +1052,7 @@ impl Game<'_> {
             if settings.flick_stick {
                 self.pad.flick.track(axes, settings.look_deadzone);
             }
+            self.pad.look.rest();
             return;
         }
         // A long frame (a hitch) must not spin the view.
@@ -1095,7 +1096,11 @@ impl Game<'_> {
             }
         };
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
-        let (yaw, pitch) = self.pad.look.turn(turn, seconds, self.smooth_camera);
+        let eased = gamepad::look_eased() && !self.smooth_camera && !settings.flick_stick;
+        let (yaw, pitch) = match eased {
+            true => self.pad.look.eased(turn, seconds),
+            false => self.pad.look.turn(turn, seconds, self.smooth_camera),
+        };
         if yaw == 0.0 && pitch == 0.0 {
             return;
         }

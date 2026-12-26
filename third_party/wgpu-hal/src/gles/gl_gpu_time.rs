@@ -233,6 +233,9 @@ fn clock(f: egl_fence::Functions, receiver: mpsc::Receiver<Fenced>) {
         let time = signalled.saturating_duration_since(start);
         last_signal = Some(signalled);
         busy += time;
+        if super::metrics::on() {
+            super::metrics::step(alloc::format!("gpu {}", fenced.label), start, signalled);
+        }
         RESULTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         match summing {
             Some((frame, total)) if frame != fenced.frame => {

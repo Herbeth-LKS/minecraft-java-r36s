@@ -6,6 +6,7 @@
 
 ## What the port changes
 - KMS/GBM screen, with no X11 or Wayland: `third_party/winit`, `third_party/wgpu-hal/src/gles/gbm_kms*`.
+- Screens mounted sideways (`KMS_ROTATE`): `third_party/wgpu-hal/src/gles/gbm_kms/turn.rs`.
 - The Mali's OpenGL ES: `third_party/wgpu-hal/src/gles/gl_*.rs`.
 - Terrain, HUD, mobs, frame pacing and a faster start: `crates/horizon-client*`.
 

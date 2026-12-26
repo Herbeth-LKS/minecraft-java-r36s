@@ -1423,9 +1423,56 @@ pub fn look_delta(
 pub struct SmoothLook {
     yaw: SmoothDouble,
     pitch: SmoothDouble,
+    /// The eased turn's speed now, in degrees a second (`eased`).
+    speed: [f32; 2],
 }
 
+/// R36H port: whether the stick's turn is eased (`HORIZON_LOOK_EASE=1`). The console's small
+/// stick goes from rest to full tilt within two frames and back within one, and the view with it.
+pub fn look_eased() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("HORIZON_LOOK_EASE").is_ok_and(|v| v == "1"))
+}
+
+/// The time the eased turn takes to come within a third of the stick's: speeding up, and slowing
+/// down (shorter, so that the view stops where it is let go).
+const EASE_IN: f32 = 0.040;
+const EASE_OUT: f32 = 0.025;
+
 impl SmoothLook {
+    /// `turn` with its speed eased towards the stick's, the small tilts finer still. Every frame,
+    /// as `turn`.
+    pub fn eased(&mut self, turn: (f32, f32), seconds: f32) -> (f64, f64) {
+        if seconds <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let full = [YAW_SPEED, PITCH_SPEED];
+        let mut wanted = [turn.0 / seconds, turn.1 / seconds];
+        // Of the full speed, squared from the tilt: its fourth root makes the curve the tilt's
+        // power of 2.5. Beyond full speed (a higher sensitivity) nothing changes.
+        let part = length([wanted[0] / full[0], wanted[1] / full[1]]);
+        if part < 1.0 {
+            wanted = wanted.map(|w| w * part.sqrt().sqrt());
+        }
+        let faster = length(wanted) > length(self.speed);
+        let left = (-seconds / if faster { EASE_IN } else { EASE_OUT }).exp();
+        for (speed, wanted) in self.speed.iter_mut().zip(wanted) {
+            *speed = wanted + (*speed - wanted) * left;
+        }
+        if wanted == [0.0; 2] && length(self.speed) < 2.0 {
+            self.speed = [0.0; 2];
+        }
+        (
+            f64::from(self.speed[0] * seconds),
+            f64::from(self.speed[1] * seconds),
+        )
+    }
+
+    /// The eased turn stands still: a menu holds the stick.
+    pub fn rest(&mut self) {
+        self.speed = [0.0; 2];
+    }
+
     /// The `(yaw, pitch)` to turn this frame, in degrees: `turn` itself
     /// without the cinematic camera, or with it the part of what the stick
     /// gave that is due now. Call it every frame the stick turns the view,
@@ -2821,6 +2868,39 @@ bind_key.hotbar.2:north
         assert_eq!(move_vector([0.0, 0.0], 0.15), None);
         let m = move_vector([1.0, 0.0], 0.15).unwrap();
         assert!(m[0] < -0.99 && m[1] == 0.0, "right is negative left");
+    }
+
+    /// The eased turn starts gently, reaches the stick's own speed, stops soon after the stick
+    /// is let go, turns about as far at 30 frames a second as at 60, and small tilts turn slower.
+    #[test]
+    fn an_eased_turn_starts_and_stops_gently() {
+        let run = |fps: u32, seconds: f32| {
+            let (mut look, dt) = (SmoothLook::default(), 1.0 / fps as f32);
+            let mut sum = 0.0;
+            let mut steps = Vec::new();
+            for _ in 0..(seconds * fps as f32).round() as u32 {
+                let (yaw, _) = look.eased((YAW_SPEED * dt, 0.0), dt);
+                steps.push(yaw as f32 / dt);
+                sum += yaw as f32;
+            }
+            let mut after = 0;
+            while look.eased((0.0, 0.0), dt).0 > 0.0 {
+                after += 1;
+            }
+            (steps, sum, after)
+        };
+        let (steps, turned, after) = run(60, 0.5);
+        assert!(steps[0] < 0.5 * YAW_SPEED && steps[0] > 0.2 * YAW_SPEED, "{}", steps[0]);
+        assert!(steps.windows(2).all(|w| w[1] >= w[0]));
+        assert!(steps[8] > 0.9 * YAW_SPEED && *steps.last().unwrap() <= YAW_SPEED * 1.001);
+        assert!((2..=8).contains(&after), "stops after {after} frames");
+        assert!((run(30, 0.5).1 - turned).abs() < 0.05 * turned);
+        let mut look = SmoothLook::default();
+        let slow = (0..60).map(|_| look.eased((YAW_SPEED / 16.0 / 60.0, 0.0), 1.0 / 60.0));
+        let slow = slow.last().unwrap().0 as f32 * 60.0;
+        assert!((slow - YAW_SPEED / 32.0).abs() < 0.1, "{slow}");
+        look.rest();
+        assert_eq!(look.eased((0.0, 0.0), 1.0 / 60.0), (0.0, 0.0));
     }
 
     #[test]

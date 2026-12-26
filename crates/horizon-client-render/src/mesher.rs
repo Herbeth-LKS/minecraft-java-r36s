@@ -7,6 +7,7 @@ mod block_layers;
 pub use crate::render_geometry::Vertex;
 pub use block_layers::BlockLayerTable;
 pub use mod_api::client::mesher::TintSource;
+mod diagonals;
 mod fluid;
 mod leaf_culling;
 mod lighting;
@@ -997,6 +998,8 @@ struct Info {
     overlay: bool,
     /// `LeavesBlock`: with opaque leaves the faces between two leaf blocks are skipped.
     leaves: bool,
+    /// `BambooStalkBlock`: its age plus one, 0 for any other block (`merge::strips`).
+    stalk: u8,
     /// A glass pane: connected-texture tiles take the cube's UVs on it (OptiFine's pane models
     /// drop vanilla's mirrored faces).
     pane: bool,
@@ -1415,6 +1418,10 @@ impl MeshTables {
                 legacy_solid: s.legacy_solid,
                 overlay: s.has_class("HalfTransparentBlock") || s.has_class("LeavesBlock"),
                 leaves: s.has_class("LeavesBlock"),
+                stalk: match s.has_class("BambooStalkBlock") {
+                    true => 1 + u8::from(prop("age") == 1),
+                    false => 0,
+                },
                 pane: pane::is_pane(s),
                 opaque_cube: leaf_culling::opaque_cube(
                     s.render_shape,
@@ -2736,6 +2743,7 @@ impl Mesher<'_> {
         let (open, hidden) = row_masks(opaque);
         out.visibility = visibility_rows(&open);
         let info = &self.tables.info;
+        let merge_stalks = merge::strips() && !self.shader_pack && !packed::packing();
         let state_flags = &self.tables.state_flags;
         let full_faces = &self.tables.full_faces;
         if self.leaf_culling.is_interior() {
@@ -2885,8 +2893,14 @@ impl Mesher<'_> {
                         continue;
                     }
                     let world = BlockPos::new(center.x * 16 + x, base_y + y, center.z * 16 + z);
+                    // R36H (`mesher::merge`): a stalk keeps one of its four looks all the way up,
+                    // where vanilla picks one a block, so that its sides merge into strips.
+                    let look = match state.stalk != 0 && merge_stalks {
+                        true => BlockPos::new(world.x, 0, world.z),
+                        false => world,
+                    };
                     if catalog
-                        .model_slots_at_small(BlockStateId(id), world, &mut model_slots)
+                        .model_slots_at_small(BlockStateId(id), look, &mut model_slots)
                         .is_err()
                     {
                         continue;
@@ -2945,6 +2959,15 @@ impl Mesher<'_> {
                                 && self.opaque_ice
                                 && state.opaque_ice
                                 && state_flags[neighbor as usize].is_opaque_ice()
+                            {
+                                skip = true;
+                            }
+                            // R36H (`mesher::merge`): the caps between two pieces of one stalk are
+                            // inside it.
+                            if state.stalk != 0
+                                && dy != 0
+                                && merge_stalks
+                                && info[neighbor as usize].stalk == state.stalk
                             {
                                 skip = true;
                             }

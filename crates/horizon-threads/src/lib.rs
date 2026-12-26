@@ -19,6 +19,7 @@ pub mod heap_owner;
 #[cfg(target_os = "linux")]
 pub mod heap_sample;
 pub mod jobs;
+pub mod quiet_cores;
 #[cfg(windows)]
 pub mod process_job;
 pub mod process_memory;

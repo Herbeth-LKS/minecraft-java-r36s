@@ -440,6 +440,7 @@ mod tests {
             legacy_solid: false,
             overlay: leaves,
             leaves,
+            stalk: 0,
             pane: false,
             opaque_cube: opaque,
             blocks_flow: false,

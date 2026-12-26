@@ -225,6 +225,17 @@ pub fn pin_current(cpus: &[usize]) -> bool {
     os::pin(cpus)
 }
 
+/// Thread `tid` of this process (0: this one) runs on `cpus` from now on (`quiet_cores`).
+/// Whether the system took it.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_thread_affinity(tid: i32, cpus: &[usize]) -> bool {
+    os::set_affinity(tid, cpus)
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_thread_affinity(_tid: i32, _cpus: &[usize]) -> bool {
+    false
+}
+
 /// Reconcile this owned helper's selection with the current reservation: off the server's
 /// core while one is held, the CPUs it had given back once it isn't. A mask inherited from
 /// the pinned server thread is widened to what that thread had before; any other mask is only

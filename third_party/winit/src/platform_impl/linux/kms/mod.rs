@@ -7,7 +7,9 @@
 //!
 //! Picked when neither `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` nor `DISPLAY` is set and a DRM device
 //! opens, or always with `WINIT_KMS=1`. `WINIT_KMS_DEVICE` names the device (default
-//! `/dev/dri/card0`); `WINIT_KMS_SIZE=WxH` overrides the screen size read from sysfs.
+//! `/dev/dri/card0`); `WINIT_KMS_SIZE=WxH` overrides the screen size read from sysfs. With
+//! `KMS_ROTATE` (0, 90, 180, 270 or `auto`; wgpu-hal turns the picture) a panel mounted sideways
+//! gives the window its size as the player sees it.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -167,6 +169,15 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, rest) = text.trim().split_once('x')?;
     let h: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     Some((w.parse().ok()?, h.parse().ok()?))
+}
+
+/// Whether the picture lies across a panel of `w` by `h` (`KMS_ROTATE`). As wgpu-hal's `Turn`.
+fn lies_across(rotate: &str, w: u32, h: u32) -> bool {
+    match rotate.trim() {
+        "auto" => h > w,
+        "90" | "270" => true,
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -611,6 +622,10 @@ impl<T: 'static> EventLoop<T> {
         {
             monitor.width = w;
             monitor.height = h;
+        }
+        let rotate = std::env::var("KMS_ROTATE").unwrap_or_default();
+        if lies_across(&rotate, monitor.width, monitor.height) {
+            std::mem::swap(&mut monitor.width, &mut monitor.height);
         }
         tracing::info!(
             "winit KMS: {path}, screen {} {}x{}",
@@ -1309,6 +1324,16 @@ mod tests {
         assert_eq!(parse_size("640x480"), Some((640, 480)));
         assert_eq!(parse_size("1920x1080i\n"), Some((1920, 1080)));
         assert_eq!(parse_size("garbage"), None);
+    }
+
+    #[test]
+    fn a_portrait_panel_gives_a_landscape_window() {
+        assert!(lies_across("auto", 720, 1280));
+        assert!(!lies_across("auto", 640, 480));
+        assert!(!lies_across("", 720, 1280));
+        assert!(!lies_across("0", 720, 1280));
+        assert!(lies_across("270", 720, 1280));
+        assert!(!lies_across("180", 640, 480));
     }
 
     #[test]

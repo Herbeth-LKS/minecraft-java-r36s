@@ -2223,3 +2223,191 @@ fn a_failed_device_change_keeps_the_previous_recording() {
     assert!(!last.failed);
     assert_eq!(last.frames_written, 1);
 }
+
+/// A sound of `frames` frames, no two stretches alike.
+#[cfg(test)]
+fn long_sound(frames: usize, channels: usize) -> Vec<f32> {
+    (0..frames * channels)
+        .map(|i| ((i as f32 * 0.013).sin() + (i as f32 * 0.00071).cos()) * 0.3)
+        .collect()
+}
+
+/// `sound` mixed in blocks of `block` frames until it stops, whole or in pieces.
+#[cfg(test)]
+fn heard(sound: &[f32], channels: u16, rate: u32, pitch: f32, block: usize, cut: bool) -> Vec<f32> {
+    let mixer = Mutex::new(Mixer::default());
+    let mut audio = Audio::silent(&ResourceSource::directory("none".into()));
+    let backend = &mut audio.backend;
+    let id = backend.create(true).unwrap();
+    backend.set_pitch(id, pitch);
+    let mut channel = backend.mixer.lock().unwrap().channels.remove(&id).unwrap();
+    channel.state = State::Initial;
+    mixer.lock().unwrap().channels.insert(id, channel);
+    let n = usize::from(channels);
+    let hop = 10_000;
+    let mut feeder = None;
+    if cut {
+        let (feed, waiting) = pieces::channel(hop);
+        let whole = (hop + pieces::OVERLAP) * n;
+        let first = Arc::new(sound[..whole.min(sound.len())].to_vec());
+        let rest = sound.to_vec();
+        feeder = Some(std::thread::spawn(move || {
+            let mut from = hop * n;
+            while from + pieces::OVERLAP * n < rest.len() {
+                if !feed.send(&rest[from..(from + whole).min(rest.len())]) {
+                    return;
+                }
+                from += hop * n;
+            }
+        }));
+        let stream = Some(StreamState::Pieces(waiting));
+        let first = Some((first, rate, channels));
+        mixer.lock().unwrap().attach_at(id, first, false, 0, stream);
+    } else {
+        attach(&mixer, id, Some((Arc::new(sound.to_vec()), rate, channels)), false);
+    }
+    let mut out = Vec::new();
+    let mut data = vec![0.0; block * 2];
+    loop {
+        let mut m = mixer.lock().unwrap();
+        let before = m.channels[&id].position;
+        mix(&mut m, &mut data, 2, 48_000);
+        let c = &m.channels[&id];
+        if c.state == State::Stopped {
+            out.extend_from_slice(&data);
+            break;
+        }
+        // Not ready: the music waited, and played nothing.
+        if cut && c.position == before && data.iter().all(|s| *s == 0.0) {
+            drop(m);
+            std::thread::yield_now();
+            continue;
+        }
+        out.extend_from_slice(&data);
+    }
+    if let Some(feeder) = feeder {
+        feeder.join().unwrap();
+    }
+    out
+}
+
+#[test]
+fn a_sound_in_pieces_is_heard_as_a_whole_one() {
+    // Around the ends of pieces too: exactly one, one and its overlap, a frame more.
+    for frames in [5_000, 10_000, 14_096, 14_097, 20_000, 24_096, 24_097, 91_234] {
+        for (channels, rate, pitch, block) in [
+            (2, 48_000, 1.0, 1024),
+            (2, 44_100, 1.0, 1024),
+            (1, 44_100, 1.0, 512),
+            (2, 44_100, 2.0, 1024),
+            (2, 96_000, 1.7, 777),
+        ] {
+            let sound = long_sound(frames, usize::from(channels));
+            let whole = heard(&sound, channels, rate, pitch, block, false);
+            let cut = heard(&sound, channels, rate, pitch, block, true);
+            let case = format!("{frames} frames, {channels} channels, {rate} Hz, x{pitch}");
+            assert_eq!(whole.len(), cut.len(), "{case}");
+            let off = whole.iter().zip(&cut).map(|(a, b)| (a - b).abs());
+            assert!(off.fold(0.0, f32::max) < 1e-5, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_stopped_sound_lets_its_decoder_go() {
+    let (feed, waiting) = pieces::channel(100);
+    let feeder = std::thread::spawn(move || while feed.send(&[0.0; 64]) {});
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(waiting);
+    feeder.join().unwrap();
+}
+
+/// `HORIZON_TEST_OGG=<resources folder>:<path>`: a real track in pieces is the whole one.
+#[test]
+#[ignore = "needs a track"]
+fn a_track_in_pieces_is_the_whole_track() {
+    let given = std::env::var("HORIZON_TEST_OGG").unwrap();
+    let (root, path) = given.split_once(':').unwrap();
+    let source = ResourceSource::directory(root.into());
+    let clock = std::time::Instant::now();
+    let (whole, rate, channels) =
+        decode(&source, path, DecodeLimits::STREAM, None, || false).unwrap();
+    println!("whole: {} KB in {:?}", whole.len() * 4 / 1024, clock.elapsed());
+    let n = usize::from(channels);
+    let (send, receive) = std::sync::mpsc::channel();
+    let clock = std::time::Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            decode::decode_pieces(&source, path, DecodeLimits::STREAM, || false, |first, more| {
+                send.send((first, more)).unwrap();
+            })
+            .unwrap();
+        });
+        let ((mut piece, r, c), more) = receive.recv().unwrap();
+        println!("begins after {:?}", clock.elapsed());
+        assert_eq!((r, c), (rate, channels));
+        let (mut at, mut position) = (0usize, 0.0f64);
+        while at < whole.len() / n {
+            if !more.advance(&mut piece, n, &mut position, 1024.0) {
+                std::thread::yield_now();
+                continue;
+            }
+            let from = position as usize;
+            let len = 1024.min(piece.len() / n - from);
+            assert!(len > 0, "ends at frame {at}");
+            assert_eq!(piece[from * n..(from + len) * n], whole[at * n..(at + len) * n]);
+            at += len;
+            position += len as f64;
+        }
+        assert_eq!(position as usize, piece.len() / n);
+    });
+}
+
+/// As the game plays one: to its end, and stopped halfway.
+#[test]
+#[ignore = "needs a track"]
+fn a_track_in_pieces_plays_through_the_mixer() {
+    let given = std::env::var("HORIZON_TEST_OGG").unwrap();
+    let (root, path) = given.split_once(':').unwrap();
+    let source = ResourceSource::directory(root.into());
+    let (whole, rate, channels) =
+        decode(&source, path, DecodeLimits::STREAM, None, || false).unwrap();
+    let frames = whole.len() / usize::from(channels);
+    drop(whole);
+    let mut audio = Audio::silent(&source);
+    for stop_at in [None, Some(100)] {
+        let id = audio.backend.create(true).unwrap();
+        let job = audio.backend.begin_stream(id).unwrap();
+        let budget = audio.backend.stream_budget.clone();
+        assert_eq!(budget.workers.load(Ordering::Relaxed), 1);
+        std::thread::scope(|s| {
+            let decoder = s.spawn(|| job.run_pieces(&source, path));
+            let mut data = vec![0.0; 2048];
+            let mut played = 0;
+            while audio.backend.mixer.lock().unwrap().channels[&id].state == State::Initial {
+                std::thread::yield_now();
+            }
+            assert_eq!(budget.workers.load(Ordering::Relaxed), 0);
+            loop {
+                let mut m = audio.backend.mixer.lock().unwrap();
+                let before = m.channels[&id].position;
+                mix(&mut m, &mut data, 2, rate);
+                if m.channels[&id].state == State::Stopped {
+                    break;
+                }
+                played += usize::from(m.channels[&id].position != before);
+                drop(m);
+                if stop_at == Some(played) {
+                    audio.backend.stop(id);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            decoder.join().unwrap();
+            println!("{played} blocks of {}", frames / 1024);
+            assert_eq!(played, stop_at.unwrap_or(frames / 1024));
+        });
+        assert!(audio.backend.stopped(id));
+        audio.backend.destroy(id);
+    }
+}

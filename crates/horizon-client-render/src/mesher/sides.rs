@@ -29,6 +29,7 @@
 //! cutout ones, so one pass over all of them draws the runs it drew before.
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::diagonals::Diagonals;
 use super::{OPAQUE_LAYER, QuadLook, TerrainSource, TerrainVertex};
 
 /// The buckets in mesh order: +X, +Z, other, +Y, -Z, -X, -Y. Seen from
@@ -91,9 +92,88 @@ pub struct Sides {
     /// Per bucket facing a positive direction, its lowest plane; facing a
     /// negative one, its highest (unused for the other bucket).
     planes: [f32; 7],
+    /// Per part (`ends`), where its quads may be cut short (`HORIZON_TERRAIN_PLANES`): the
+    /// quads before the first number all lie at or beyond the plane, from where they turn away
+    /// from an eye that is not past it. Fewest first; 0 for no cut.
+    cuts: [[(u32, f32); CUTS]; 14],
+    /// The other bucket's cutout quads by the diagonal they face (`HORIZON_TERRAIN_DIAGONALS`).
+    #[serde(skip)]
+    diagonals: Diagonals,
+}
+
+/// The places a part may be cut at: a quarter, half and three quarters of its quads.
+const CUTS: usize = 3;
+/// Quads worth another draw call: a cut that splits a run of draws leaves out at least these.
+const CUT_WORTH: u32 = 192;
+
+/// Whether parts are cut where their quads turn away from an eye beside or inside the section
+/// (`HORIZON_TERRAIN_PLANES=1`), not only left out whole: the quads that make a cut worth
+/// another draw call (`CUT_WORTH`, or the variable's own number above 1).
+fn cut_worth() -> Option<u32> {
+    static WORTH: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *WORTH.get_or_init(|| {
+        let asked = std::env::var("HORIZON_TERRAIN_PLANES").ok()?;
+        let worth = match asked.parse().ok()? {
+            0 => return None,
+            1 => CUT_WORTH,
+            n => n,
+        };
+        log::info!("Horizon renderer: sides cut at the eye's plane, from {worth} quads");
+        Some(worth)
+    })
 }
 
 impl Sides {
+    /// Works out `cuts` from the sorted quads.
+    fn cut(&mut self, solid: &[TerrainVertex]) {
+        let mut start = 0;
+        for n in 0..14 {
+            let end = self.ends[n];
+            let quads = end - start;
+            if let Bucket::Side(axis, _) = BUCKETS[slot(self.grouped, n).0]
+                && quads >= 8
+            {
+                for (i, cut) in self.cuts[n].iter_mut().enumerate() {
+                    let skipped = quads * (i as u32 + 1) / (CUTS as u32 + 1);
+                    let last = (start + skipped - 1) as usize * 4;
+                    // Outside in: the last quad skipped is the one nearest to being seen.
+                    *cut = (skipped, solid[last].pos[axis]);
+                }
+            }
+            start = end;
+        }
+    }
+
+    /// Works out `diagonals`, for a mesh sorted for two passes.
+    fn sort_diagonals(
+        &mut self,
+        solid: &mut [TerrainVertex],
+        tints: &mut [u32],
+        sources: &mut [TerrainSource],
+        looks: &mut [QuadLook],
+    ) {
+        // The other bucket's cutout part (`slot`).
+        let part = 7 + OTHER;
+        let quads = [self.ends[part - 1] as usize, self.ends[part] as usize];
+        self.diagonals = Diagonals::sort(quads, solid, tints, sources, looks);
+    }
+
+    /// How many of part `n`'s first quads turn away from an eye at `eye`, seen down to `low`.
+    fn turned_away(&self, n: usize, eye: [f32; 3], low: f32) -> u32 {
+        let Bucket::Side(axis, positive) = BUCKETS[slot(self.grouped, n).0] else {
+            return 0;
+        };
+        let away = |plane: f32| match (axis, positive) {
+            (_, true) => eye[axis] <= plane - MARGIN,
+            (1, false) => low >= plane + MARGIN,
+            (_, false) => eye[axis] >= plane + MARGIN,
+        };
+        let cuts = self.cuts[n].iter().rev();
+        cuts.filter(|c| c.0 > 0)
+            .find(|c| away(c.1))
+            .map_or(0, |c| c.0)
+    }
+
     /// `quads` solid quads in one bucket drawn from everywhere: for meshes
     /// that were not sorted.
     pub fn unsorted(quads: u32) -> Self {
@@ -104,6 +184,8 @@ impl Sides {
             grouped: false,
             split: false,
             planes: [0.0; 7],
+            cuts: Default::default(),
+            diagonals: Default::default(),
         }
     }
 
@@ -120,6 +202,8 @@ impl Sides {
             grouped,
             split,
             planes,
+            cuts: Default::default(),
+            diagonals: Default::default(),
         }
     }
 
@@ -205,7 +289,7 @@ impl Sides {
             }
             return;
         }
-        self.runs_mask(seen_mask, part, draw);
+        self.runs_mask(seen_mask, part, Some((eye, low)), draw);
     }
 
     /// For GPU culling's copy of `visible_from` with every part (`gfx::gpu_culling`),
@@ -238,13 +322,38 @@ impl Sides {
             }
             return;
         }
-        self.runs_mask(0x7f, part, draw);
+        self.runs_mask(0x7f, part, None, draw);
     }
 
-    /// Calls `draw` for each run of `part`'s quads in the buckets `seen_mask` keeps.
-    fn runs_mask(&self, seen_mask: u8, part: Part, mut draw: impl FnMut(u32, u32)) {
+    /// Calls `draw` for each run of `part`'s quads in the buckets `seen_mask` keeps, less those
+    /// turned away from the eye (`cuts`).
+    fn runs_mask(
+        &self,
+        seen_mask: u8,
+        part: Part,
+        eye: Option<([f32; 3], f32)>,
+        mut draw: impl FnMut(u32, u32),
+    ) {
         let mut start = 0;
         let mut run: Option<u32> = None;
+        // The quads `start..end`, drawn or not, less the first `away`.
+        let mut stretch = |kept: bool, start: u32, end: u32, away: u32, worth: u32| {
+            if end == start {
+                return;
+            }
+            match (kept, run) {
+                (true, None) => run = Some(start + away),
+                (true, Some(first)) if away >= worth => {
+                    draw(first, start - first);
+                    run = Some(start + away);
+                }
+                (false, Some(first)) => {
+                    draw(first, start - first);
+                    run = None;
+                }
+                _ => {}
+            }
+        };
         for (n, &end) in self.ends.iter().enumerate() {
             if end == start {
                 continue;
@@ -256,13 +365,22 @@ impl Sides {
                 Part::Opaque => !cutout,
                 Part::Cutout => cutout,
             };
-            match (wanted && (seen_mask & (1u8 << bucket)) != 0, run) {
-                (true, None) => run = Some(start),
-                (false, Some(first)) => {
-                    draw(first, start - first);
-                    run = None;
+            let kept = wanted && (seen_mask & (1u8 << bucket)) != 0;
+            match eye {
+                Some((eye, _)) if kept && cutout && bucket == OTHER && self.diagonals.any() => {
+                    let mut at = start;
+                    self.diagonals.visible(start, eye, |first, end| {
+                        // Runs with few quads between them draw as one all the same (`bridge`).
+                        stretch(false, at, first, 0, u32::MAX);
+                        stretch(true, first, end, 0, u32::MAX);
+                        at = end;
+                    });
                 }
-                _ => {}
+                Some((eye, low)) if kept => {
+                    let away = self.turned_away(n, eye, low);
+                    stretch(true, start, end, away, cut_worth().unwrap_or(CUT_WORTH));
+                }
+                _ => stretch(kept, start, end, 0, u32::MAX),
             }
             start = end;
         }
@@ -894,7 +1012,7 @@ fn sort_with(
     grouped: bool,
     scratch: &mut SortScratch,
 ) -> Sides {
-    sort_with_compact_limit(
+    let mut sides = sort_with_compact_limit(
         solid,
         tints,
         sources,
@@ -902,7 +1020,14 @@ fn sort_with(
         grouped,
         scratch,
         MAX_COMPACT_QUADS,
-    )
+    );
+    if cut_worth().is_some() {
+        sides.cut(solid);
+    }
+    if grouped && super::diagonals::enabled() {
+        sides.sort_diagonals(solid, tints, sources, looks);
+    }
+    sides
 }
 
 fn sort_with_compact_limit(
@@ -989,6 +1114,8 @@ fn sort_with_compact_limit(
             grouped,
             split: true,
             planes,
+            cuts: Default::default(),
+            diagonals: Default::default(),
         };
     }
 
@@ -1243,12 +1370,160 @@ fn sort_with_compact_limit(
         grouped,
         split: true,
         planes,
+        cuts: Default::default(),
+        diagonals: Default::default(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Cut at the eye's plane, a section still draws every quad an eye sees the front of, from
+    /// inside it and around, and fewer of the others than without the cuts.
+    #[test]
+    fn cuts_keep_every_front() {
+        let mut solid = Vec::new();
+        let mut state = 7u32;
+        let mut rand = |n: u32| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (state >> 16) % n
+        };
+        for _ in 0..3000 {
+            let axis = rand(3) as usize;
+            let (u, w) = [(1, 2), (2, 0), (0, 1)][axis];
+            let at = [rand(16), rand(16), rand(16)].map(|c| c as f32);
+            let shift = rand(3) as f32 * 0.3125;
+            let layer = if rand(2) == 0 { OPAQUE_LAYER } else { 0 };
+            let mut corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+            if rand(2) == 0 {
+                corners.reverse();
+            }
+            for (a, b) in corners {
+                let mut pos = at;
+                pos[axis] += shift;
+                pos[u] += a;
+                pos[w] += b;
+                solid.push(TerrainVertex {
+                    pos,
+                    layer,
+                    ..bytemuck::Zeroable::zeroed()
+                });
+            }
+        }
+        let plain = sort_parts(&mut solid, true);
+        let mut cut = plain;
+        cut.cut(&solid);
+        let front = |quad: usize, eye: [f32; 3]| {
+            let q = &solid[quad * 4..quad * 4 + 4];
+            let axis = (0..3)
+                .find(|&i| q.iter().all(|v| v.pos[i] == q[0].pos[i]))
+                .unwrap();
+            let (u, w) = [(1, 2), (2, 0), (0, 1)][axis];
+            let d = |k: usize, i: usize| q[k].pos[i] - q[0].pos[i];
+            let up = d(1, u) * d(2, w) - d(1, w) * d(2, u) > 0.0;
+            (eye[axis] - q[0].pos[axis]) * if up { 1.0 } else { -1.0 } > 0.0
+        };
+        let mut eyes = vec![[8.0, 8.0, 8.0], [-20.0, 5.5, 40.0], [3.0, 90.0, 3.0]];
+        eyes.extend((0..40).map(|_| [0; 3].map(|_| rand(600) as f32 / 10.0 - 20.0)));
+        let (mut without, mut with) = (0, 0);
+        for eye in eyes {
+            for part in [Part::Opaque, Part::Cutout] {
+                let quads = |sides: &Sides| {
+                    let mut drawn = Vec::new();
+                    sides.visible_from(eye, eye[1], part, |first, n| drawn.extend(first..first + n));
+                    drawn
+                };
+                let (all, kept) = (quads(&plain), quads(&cut));
+                without += all.len();
+                with += kept.len();
+                for q in all {
+                    if kept.binary_search(&q).is_err() {
+                        assert!(!front(q as usize, eye), "{q} seen from {eye:?}");
+                    }
+                }
+            }
+        }
+        assert!(with < without * 95 / 100, "{with} of {without}");
+    }
+
+    /// Grass on a slope, among leaves: with its diagonals apart, a section draws every quad an eye
+    /// sees the front of, from inside it and around, each once, and about half of the plants'.
+    #[test]
+    fn diagonals_keep_every_front() {
+        let mut solid = cube([3.0, 1.0, 3.0], 0);
+        let mut id = 0u16;
+        for x in 0..16u8 {
+            for z in 0..16u8 {
+                // A plant's own shift, as OffsetType.XZ gives it.
+                let shift = [f32::from(x * 7 % 16), f32::from(z * 5 % 16)].map(|s| s / 32.0 - 0.25);
+                let at = |u: f32, y: f32, v: f32| {
+                    [
+                        f32::from(x) + shift[0] + u,
+                        f32::from((x + z) / 4) + y,
+                        f32::from(z) + shift[1] + v,
+                    ]
+                };
+                let (a, b) = (0.05, 0.95);
+                for (p, q) in [([a, a], [b, b]), ([a, b], [b, a])] {
+                    for (p, q) in [(p, q), (q, p)] {
+                        let corners = [(p, 1.0), (p, 0.0), (q, 0.0), (q, 1.0)];
+                        solid.extend(corners.map(|(c, y)| TerrainVertex {
+                            pos: at(c[0], y, c[1]),
+                            layer: id,
+                            ..bytemuck::Zeroable::zeroed()
+                        }));
+                        id += 1;
+                    }
+                }
+            }
+        }
+        let mut before = solid.clone();
+        let plain = sort_parts(&mut before, true);
+        let mut after = before.clone();
+        let quads = after.len() / 4;
+        let mut tints: Vec<u32> = (0..quads as u32).collect();
+        let mut apart = plain;
+        apart.sort_diagonals(&mut after, &mut tints, &mut [], &mut []);
+        assert!(apart.diagonals.any());
+        for (q, &from) in tints.iter().enumerate() {
+            assert_eq!(after[q * 4].pos, before[from as usize * 4].pos);
+        }
+        let front = |q: usize, eye: [f32; 3]| {
+            let p = |k: usize| glam::Vec3::from(after[q * 4 + k].pos);
+            let normal = (p(1) - p(0)).cross(p(2) - p(0)).normalize();
+            normal.dot(glam::Vec3::from(eye) - p(0)) > 0.0
+        };
+        let mut eyes = vec![[8.0, 5.0, 8.0], [0.3, 2.0, 0.2]];
+        for i in 0..64 {
+            let turn = i as f32 * 0.7;
+            let far = 3.0 + (i * 13 % 90) as f32;
+            eyes.push([8.0 + far * turn.sin(), i as f32 / 3.0, 8.0 + far * turn.cos()]);
+        }
+        let (mut without, mut with, mut draws) = (0, 0, 0);
+        for eye in &eyes {
+            let mut kept = Vec::new();
+            apart.visible_from(*eye, eye[1], Part::Cutout, |first, n| {
+                assert!(n > 0);
+                kept.extend(first..first + n);
+                draws += 1;
+            });
+            assert!(kept.is_sorted_by(|a, b| a < b));
+            plain.visible_from(*eye, eye[1], Part::Cutout, |_, n| without += n);
+            with += kept.len() as u32;
+            for q in 0..quads {
+                if front(q, *eye) {
+                    assert!(kept.binary_search(&(q as u32)).is_ok(), "{q} seen from {eye:?}");
+                }
+            }
+        }
+        println!("{with} of {without} quads, {draws} draws from {} eyes", eyes.len());
+        assert!(with < without * 60 / 100, "{with} of {without}");
+        // Every way: all of them, in one run.
+        let mut all = Vec::new();
+        apart.every(Part::Cutout, |first, n| all.push((first, n)));
+        assert_eq!(all, [(0, quads as u32)]);
+    }
 
     /// Reference 2D connected-component Morton keys on one axis-aligned plane run.
     fn reference_plane_keys(run: &[[TerrainVertex; 4]], axis: usize) -> Vec<u16> {

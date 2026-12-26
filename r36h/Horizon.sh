@@ -45,6 +45,11 @@ if [ -z "$(ls -A "$GAMEDIR/resources" 2>/dev/null)" ]; then
 fi
 msg "Horizon: loading... (the first start is slow)"
 
+# The console's menu starts ports with almost the highest priority (nice -19), which every thread of
+# the game would get, the server and the music ahead of the picture. The usual one, from here on: only
+# the threads that make the picture and the sound are raised (adjust_thread).
+renice -n 0 -p $$ >/dev/null 2>&1
+
 # What the device has, for the log.
 echo "=== $(date) ==="
 uname -a
@@ -140,6 +145,11 @@ export HORIZON_QUICK_START=1
 export HORIZON_STARTUP_TRACE="$GAMEDIR/startup.json"
 export HORIZON_GRAPHICS_API=opengl
 export WINIT_KMS=1
+
+# Screens mounted sideways, as in the RG52 Mini: how far clockwise the picture turns. auto turns it
+# by 90 when the screen is taller than wide, and leaves the R36H's alone. If the picture is upside
+# down, write 270 here; 0 never turns it.
+export KMS_ROTATE=auto
 # The HUD's single texture (items, blocks, interface) at 4096x4096 (64 MB) at most: it is 112 MB
 # otherwise and, together with the previous copy, runs the GPU out of memory as the menu opens.
 export HORIZON_ATLAS_MAX=4096
@@ -180,6 +190,9 @@ export HORIZON_SPAWN_EVERY=4
 # Sound with a ~93 ms buffer from the start: with the short one it kept failing and reopening
 # mid-game until it reached this size, and once froze the game for 230 ms. 1024 is the original.
 export HORIZON_AUDIO_BUFFER=4096
+# Music is decoded a second at a time while it plays, not whole when it starts: that took 30 to 150
+# MB, and the picture stuttered while room was made. 0 turns it off.
+export HORIZON_SOUND_PIECES=1
 # On respawn, the world's video memory (24 MB) is reused instead of asked for again (each death
 # stopped the game for 200 to 330 ms). 0 turns it off.
 export HORIZON_ARENA_KEEP=1
@@ -272,21 +285,50 @@ export WGPU_GLES_MEDIUMP_VARYINGS=vs_lite,vs_lite_opaque,vs_lite_cutout,vs_lite_
 # Equal full-block faces side by side become one face (up to 8x8 blocks): the GPU processes fewer
 # vertices, which is what weighs most on the Mali-G31 (memory, not pixels).
 export HORIZON_TERRAIN_MERGE=1
+# The same upwards for narrow faces, like bamboo stalks: one tall face instead of one per block. A
+# bamboo keeps the same look all the way up. 0 draws one face per block.
+export HORIZON_TERRAIN_STRIPS=1
+# Leaves out the faces turned away from the player before they reach the GPU, which would only throw
+# them away. The picture is the same. 0 turns it off.
+export HORIZON_TERRAIN_PLANES=1
+# The same for grass, flowers and saplings, which stand at 45 degrees: only the sides that face the
+# player are drawn. The picture is the same. 0 turns it off.
+export HORIZON_TERRAIN_DIAGONALS=1
+# The world's picture, the hand and the interface go to the screen in one go, instead of the GPU
+# saving and reading the whole screen back between them. The picture is the same. 0 turns it off.
+export WGPU_GLES_JOIN_PASSES=1
 # The interface (HUD) writes its vertices to 3 buffers in turn. Rewriting one buffer while the GPU
 # still used it made the Mali driver copy all of its 2.5 MiB every frame (most of the driver's
 # copies, up to more than one core).
 export HORIZON_HUD_RING=3
 # The same for the vertices of mobs and items in the world (704 KiB copied every frame).
 export HORIZON_ENTITY_RING=3
+# Mobs and items: five samples of their texture a pixel instead of one, so they flicker less and
+# their pixels have smooth edges, as the terrain's do. The outline stays the same. 0 turns it off.
+export HORIZON_ENTITY_SMOOTH=1
 # Above 4 chunks the terrain outgrows its first 24 MB. Instead of swapping the buffer for a larger
 # one and copying everything (0.4 to 0.8 s stopped each time), opens another of 8 MB beside it.
 export HORIZON_ARENA_PAGE_MIB=8
 # Cores (CORES=1; 0 turns it off): the drawing thread (the main one) stays on core 3 and the one
 # that hands the frames to the GPU (Render submit) on core 2, both at a higher priority (nice -10);
-# the Mali driver's thread that sends work to the GPU (mali-cmar-backe) also gets priority (nice
-# -5). The rest (server, world, sound, the driver's helpers) uses any core, below them.
+# the Mali driver's thread that sends work to the GPU (mali-cmar-backe) goes ahead of everything the
+# moment it wakes (real time): it takes 1 ms a frame, and the GPU stands still while it waits. The
+# sound's output goes ahead of the background too (nice -10). The rest (server, world, sound, the driver's helpers) keeps to cores 0 and 1 while a world is
+# played (QUIET_CORES), so loading new chunks does not hold back the picture; in menus and on loading
+# screens it uses any core. The game moves its own threads. QUIET_CORES= (empty) turns that off.
 # Background threads keep a lower priority (nice 10).
 CORES=${CORES:-1}
+QUIET_CORES=${QUIET_CORES-0,1}
+[ "$CORES" = 1 ] && [ "$(nproc --all 2>/dev/null)" = 4 ] || QUIET_CORES=
+export HORIZON_QUIET_CORES="$QUIET_CORES"
+# In play the GPU driver's code (15 MB) stays in memory, so that no frame waits to read it again.
+export HORIZON_KEEP_DRIVER=1
+free_cores() { # PID: any core, unless the game chooses
+  [ -n "$QUIET_CORES" ] || $ESUDO taskset -p f "$1" >/dev/null 2>&1
+}
+# The camera speeds up and slows down gently with the stick, and small tilts turn it slower. 0 turns
+# it as fast as the stick moves.
+export HORIZON_LOOK_EASE=1
 adjust_thread() { # TID NAME
   case "$2" in
     horizon-worker*|Chunk\ decoder*|horizon-region*|World\ data*|Server\ data*|occlusion*)
@@ -297,13 +339,16 @@ adjust_thread() { # TID NAME
     "Render submit")
       $ESUDO taskset -p 4 "$1" >/dev/null 2>&1; $ESUDO renice -n -10 -p "$1" >/dev/null 2>&1 ;;
     mali-cmar-backe*)
-      $ESUDO taskset -p f "$1" >/dev/null 2>&1; $ESUDO renice -n -5 -p "$1" >/dev/null 2>&1 ;;
+      free_cores "$1"
+      $ESUDO chrt -f -p 1 "$1" >/dev/null 2>&1 || $ESUDO renice -n -15 -p "$1" >/dev/null 2>&1 ;;
+    cpal_alsa_out*|Audio\ output*)
+      free_cores "$1"; $ESUDO renice -n -10 -p "$1" >/dev/null 2>&1 ;;
     *)
       if [ "$1" = "$GAME_PID" ]; then
         $ESUDO taskset -p 8 "$1" >/dev/null 2>&1; $ESUDO renice -n -10 -p "$1" >/dev/null 2>&1
       else
         # New threads inherit the core of the one that made them: free on all of them.
-        $ESUDO taskset -p f "$1" >/dev/null 2>&1
+        free_cores "$1"
       fi ;;
   esac
 }
@@ -339,11 +384,13 @@ for MODE in direct fence thread zeros finish; do
   [ -f "$HORIZON_STARTUP_TRACE" ] && mv -f "$HORIZON_STARTUP_TRACE" "$GAMEDIR/startup-previous.json"
   ./horizon-official "${ARGS[@]}" &
   GAME_PID=$!
+  $ESUDO prlimit --pid "$GAME_PID" --memlock=67108864:67108864 >/dev/null 2>&1
 
   # SELECT+START closes the game (PortMaster's gptokeyb, mapping nothing else: Horizon reads the
   # controls itself). Leaving this way, and not by switching off, saves the logs to the card.
   if [ -n "$GPTOKEYB" ]; then
     $GPTOKEYB "horizon-official" -c "$GAMEDIR/horizon.gptk" &
+    [ -n "$QUIET_CORES" ] && $ESUDO taskset -p 3 $! >/dev/null 2>&1
   fi
 
   # Light watchdog, every 5 s and only with bash's own commands (no new processes and no forced
@@ -381,6 +428,8 @@ for MODE in direct fence thread zeros finish; do
       HEAT="$HEAT$LINE"
       [ $(( ROUNDS % 6 )) = 0 ] && { printf '%s' "$HEAT" >> "$GAMEDIR/heat.txt"; HEAT=""; }
       [ $(( ROUNDS % 12 )) = 0 ] && echo "memory: $(memory_mhz) MHz"
+      # Once, in play: each thread's priority and core.
+      [ "$ROUNDS" = 36 ] && ps -L -o tid,cls,rtprio,ni,psr,comm -p "$GAME_PID"
       if [ "$IDLE" -ge 6 ]; then
         echo "=== frozen: ~30 s without using the CPU ===" > "$GAMEDIR/frozen-$MODE.txt"
         kill -9 "$GAME_PID" 2>/dev/null

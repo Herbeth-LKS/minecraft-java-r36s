@@ -336,6 +336,27 @@ fn world_text_color(in: Out, color: vec4<f32>) -> vec4<f32> {
 @fragment fn fs_entity_unmarked(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return frame_stored(entity_color(in, front));
 }
+// The port's `HORIZON_ENTITY_SMOOTH=1` (gfx.rs `entity_shader`): a model's texture at four points
+// of the pixel (a rotated grid) besides its middle, so small texels don't flicker and the edges of
+// large ones are smooth, as terrain's are. The middle alone says how opaque the pixel is: the
+// outline stays, and the empty texels around a part or a sprite don't bleed in.
+const ENTITY_SMOOTH: bool = false;
+fn smooth_texel(uv: vec2<f32>, middle: vec4<f32>, overlay: u32) -> vec4<f32> {
+    let du = dpdx(uv);
+    let dv = dpdy(uv);
+    // Models and items: not clouds, portals, beams, particles, cracks or text.
+    let model = overlay <= 1u || overlay == 5u || overlay == 7u || overlay == 8u
+        || (overlay >= 16u && overlay < 34u) || overlay == 36u;
+    if !model || middle.a < 0.1 { return middle; }
+    let a = 0.125 * du + 0.375 * dv;
+    let b = 0.375 * du - 0.125 * dv;
+    let s = textureSampleLevel(atlas, atlas_sampler, uv + a, 0.0);
+    let t = textureSampleLevel(atlas, atlas_sampler, uv - a, 0.0);
+    let u = textureSampleLevel(atlas, atlas_sampler, uv + b, 0.0);
+    let v = textureSampleLevel(atlas, atlas_sampler, uv - b, 0.0);
+    let sum = middle.rgb * middle.a + s.rgb * s.a + t.rgb * t.a + u.rgb * u.a + v.rgb * v.a;
+    return vec4(sum / (middle.a + s.a + t.a + u.a + v.a), middle.a);
+}
 fn entity_color(in: Out, front: bool) -> vec4<f32> {
     var uv = in.uv;
     if in.overlay == 6u { uv.y = in.wrap.x + fract(in.uv.y) * in.wrap.y; }
@@ -343,7 +364,8 @@ fn entity_color(in: Out, front: bool) -> vec4<f32> {
         // Each crack's stage sprite: its origin in the light bytes, its size in glint_uv (breaking::sprite).
         uv = crumbling_uv(in.uv, in.wrap, in.glint_uv, textureDimensions(atlas));
     }
-    let texel = textureSample(atlas, atlas_sampler, uv);
+    var texel = textureSample(atlas, atlas_sampler, uv);
+    if ENTITY_SMOOTH { texel = smooth_texel(uv, texel, in.overlay); }
     var tint = select(in.back_color, in.color, front);
     if in.overlay == 38u {
         // RenderPipelines.ENTITY_CUTOUT_DISSOLVE (entity.fsh's DISSOLVE): gone where the vertex

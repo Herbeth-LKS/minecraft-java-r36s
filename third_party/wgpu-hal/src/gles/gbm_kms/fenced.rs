@@ -165,6 +165,16 @@ pub(in crate::gles) struct Wanted {
     direct: bool,
 }
 
+impl Wanted {
+    /// With `copied`, the frames are drawn elsewhere first, never straight into the images.
+    pub(in crate::gles) fn copied_to(self, copied: bool) -> Self {
+        Self {
+            direct: self.direct && !copied,
+            ..self
+        }
+    }
+}
+
 /// What `WGPU_KMS_PRESENT` asks for; `None` without `fence`.
 pub(in crate::gles) fn wanted() -> Option<Wanted> {
     static WANTED: OnceLock<Option<Wanted>> = OnceLock::new();
@@ -466,7 +476,7 @@ impl Fenced {
                 image
             }
         };
-        self.dump(gl, self.images[image].framebuffer);
+        self.display.dump(gl, Some(self.images[image].framebuffer));
         let fence = unsafe {
             (self.functions.create_sync)(self.egl_display, EGL_SYNC_FENCE_KHR, [EGL_NONE].as_ptr())
         };
@@ -522,33 +532,6 @@ impl Fenced {
                     }
                     String::from("no image came free: the GPU or the screen stopped")
                 })
-    }
-
-    /// `WGPU_KMS_PRESENT_DUMP=<file>`, on a simulated screen: the last frame's raw pixels, the
-    /// screen's top row first, for a test to look at.
-    fn dump(&self, gl: &glow::Context, framebuffer: glow::Framebuffer) {
-        if !self.display.simulated {
-            return;
-        }
-        let Some(path) = std::env::var_os("WGPU_KMS_PRESENT_DUMP") else {
-            return;
-        };
-        let (w, h) = self.display.size();
-        let mut pixels = alloc::vec![0u8; (w * h * 4) as usize];
-        unsafe {
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(framebuffer));
-            gl.read_pixels(
-                0,
-                0,
-                w as i32,
-                h as i32,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut pixels)),
-            );
-            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
-        }
-        let _ = std::fs::write(path, pixels);
     }
 
     /// Shows what is on its way, ends the thread and frees the images. The one on screen stays

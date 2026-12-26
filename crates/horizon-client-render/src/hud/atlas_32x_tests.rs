@@ -127,3 +127,23 @@ fn index(files: Vec<(&str, u32)>) -> ResourceSource {
         .collect();
     ResourceSource::indexed(map)
 }
+
+/// With `HORIZON_ATLAS_MAX=4096` (a handheld with 1 GiB) the game's own resources fit the atlas
+/// with every mob's texture whole: none is halved. Needs the resources and the variable.
+#[test]
+#[ignore = "needs HORIZON_TEST_RESOURCES and HORIZON_ATLAS_MAX=4096"]
+fn a_4096_atlas_keeps_the_mobs_textures_whole() {
+    assert_eq!(std::env::var("HORIZON_ATLAS_MAX").as_deref(), Ok("4096"));
+    let dir = std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES");
+    let root = ResourceSource::directory(PathBuf::from(dir));
+    let atlas = HudAtlas::pack(&root, &root, WALKED_TEXTURE_FOLDERS, true, false, Some(4096)).unwrap();
+    println!("atlas {}x{}", atlas.width, atlas.height);
+    let size = (atlas.width, atlas.height);
+    let halved: Vec<_> = (atlas.sprites.iter())
+        .filter(|(name, r)| !name.starts_with("gui/title/background/") && r.texels(size) != (r.w, r.h))
+        .map(|(name, r)| (name.clone(), r.texels(size), (r.w, r.h)))
+        .collect();
+    println!("{} smaller than drawn: {:?}", halved.len(), &halved[..halved.len().min(12)]);
+    assert_eq!(atlas.sprites["entity/zombie/zombie"].texels(size), (64, 64));
+    assert!(!halved.iter().any(|h| h.0.starts_with("entity/")));
+}

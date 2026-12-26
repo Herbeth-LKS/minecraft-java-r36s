@@ -106,6 +106,8 @@ mod gl_busy_copy;
 mod gl_repeats;
 #[cfg(not(target_family = "wasm"))]
 mod gl_gpu_time;
+#[cfg(not(target_family = "wasm"))]
+mod gl_pass_join;
 /// GPU frame times from `WGPU_GLES_GPU_TIME` (the R36H port's Dynamic Resolution reads them).
 #[cfg(not(target_family = "wasm"))]
 pub use self::gl_gpu_time::{on as gpu_time_on, results as gpu_time_results, take_frame_times};
@@ -114,6 +116,11 @@ mod gl_programs;
 /// Shader compile times and what `WGPU_GLES_PROGRAM_CACHE` saved (the R36H port).
 #[cfg(not(target_family = "wasm"))]
 pub use self::gl_programs::programs_made;
+#[cfg(not(target_family = "wasm"))]
+mod metrics;
+/// The backend's steps one by one, for the game's recording of itself (the R36H port).
+#[cfg(not(target_family = "wasm"))]
+pub use self::metrics::{monotonic_ns, record_metrics, take_metrics, Event as MetricsEvent};
 #[cfg(not(target_family = "wasm"))]
 mod shown;
 /// Whether the KMS loading screen covers the game's frames.

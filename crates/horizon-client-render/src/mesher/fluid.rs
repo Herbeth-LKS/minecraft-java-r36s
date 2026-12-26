@@ -608,6 +608,7 @@ mod tests {
             legacy_solid: false,
             overlay: false,
             leaves: false,
+            stalk: 0,
             pane: false,
             opaque_cube: false,
             blocks_flow: false,

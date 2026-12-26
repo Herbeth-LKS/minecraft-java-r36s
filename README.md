@@ -71,6 +71,7 @@ From the new release, copy only `ports/Horizon.sh` and `ports/horizon/horizon-of
 | *Missing … play 26.3 once* | Some game files are missing. Open 26.3 up to the menu and convert again. |
 | The console says the game files are missing | The `ports/horizon/resources` folder on the card is empty. Repeat steps 3 and 4. |
 | It froze while loading | Turn the console off and open the game again. The next start rebuilds what may have caused it. |
+| The picture is sideways or upside down | Consoles with a portrait screen are turned automatically. If yours is turned the wrong way, open `ports/Horizon.sh` in a text editor and change `KMS_ROTATE=auto` to `90`, `270` or `0`. |
 | Wrong textures or colours | Delete `ports/horizon/shader-cache.bin`. The game makes a new one. |
 
 If that does not help, open an [issue](../../issues) with the file `ports/horizon/log.txt`, your console model and the system version.
