@@ -146,4 +146,6 @@ fn a_4096_atlas_keeps_the_mobs_textures_whole() {
     println!("{} smaller than drawn: {:?}", halved.len(), &halved[..halved.len().min(12)]);
     assert_eq!(atlas.sprites["entity/zombie/zombie"].texels(size), (64, 64));
     assert!(!halved.iter().any(|h| h.0.starts_with("entity/")));
+    // The on-screen keyboard's letters are drawn from here: without it its keys are blank.
+    assert_eq!(atlas.sprites["horizon/ui-text"].texels(size), (512, 256));
 }

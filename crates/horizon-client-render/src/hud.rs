@@ -1278,11 +1278,13 @@ impl HudAtlas {
             ));
         }
         // The on-screen keyboard's text and corner masks (ui_theme), rasterized at run time.
-        // Nothing draws from it now; a device short of memory (`HORIZON_ATLAS_MAX`) needs its
-        // 2 Mi texels, or the mobs' textures are halved to fit (`layout_halving`).
-        if env_atlas_max().is_none() {
-            images.push(("horizon/ui-text".into(), 2048, 1024, Vec::new()));
-        }
+        // A device short of memory (`HORIZON_ATLAS_MAX`) has a small screen, so a small slot holds
+        // them: with the whole 2 Mi texels the mobs' textures are halved to fit (`layout_halving`).
+        let (w, h) = match env_atlas_max() {
+            None => (2048, 1024),
+            Some(_) => (512, 256),
+        };
+        images.push(("horizon/ui-text".into(), w, h, Vec::new()));
     }
     /// Only the font's metrics, for a game that draws nothing (the
     /// integrated or dedicated server): text measures as with the full atlas,

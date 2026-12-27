@@ -199,6 +199,37 @@ export HORIZON_ARENA_KEEP=1
 rm -f "$GAMEDIR"/gl-trace*.txt "$GAMEDIR"/frozen*.txt "$GAMEDIR"/ram*.log "$GAMEDIR"/game-log-*.txt
 export RUST_BACKTRACE=1
 export SDL_GAMECONTROLLERCONFIG="${sdl_controllerconfig:-$SDL_GAMECONTROLLERCONFIG}"
+# The game knows a controller by its number, and some systems list theirs under another one, made of
+# its name (the RG52 Mini's, where L2 and R2 then did nothing). Repeats those rows with the number
+# the game looks for.
+pad_rows() { # DEVICES: as /proc/bus/input/devices
+  local line bus ven pro ver name id hex row new
+  local rows="$SDL_GAMECONTROLLERCONFIG
+$RG52_MINI_ROW"
+  while IFS= read -r line; do
+    case "$line" in
+      I:*) read -r _ bus ven pro ver <<< "$line"
+           bus=${bus#*=} ven=${ven#*=} pro=${pro#*=} ver=${ver#*=} ;;
+      N:*) name=${line#*\"}; name=${name%\"} ;;
+      H:*js[0-9]*)
+        id="${bus:2}${bus:0:2}0000${ven:2}${ven:0:2}0000${pro:2}${pro:0:2}0000${ver:2}${ver:0:2}0000"
+        case "$SDL_GAMECONTROLLERCONFIG" in *"$id,"*) continue ;; esac
+        hex=$(printf '%s' "${name:0:11}" | od -An -tx1 | tr -d ' \n')
+        while IFS= read -r row; do
+          # Bytes 3 and 4 are a checksum of the name: the game's number has none.
+          if [ "${row:8:22}" = "${hex:0:22}" ] && [ -n "$hex" ] || [ "${row:0:4}0000${row:8:24}" = "$id" ]; then
+            new=$(printf '%s' "$id${row:32}" | sed 's/,crc:[^,]*//')
+            SDL_GAMECONTROLLERCONFIG="$SDL_GAMECONTROLLERCONFIG
+$new"
+            echo "controller: $name ($id) uses the system's buttons for ${row:0:32}"
+            break
+          fi
+        done <<< "$rows" ;;
+    esac
+  done < "$1"
+}
+RG52_MINI_ROW="1900a4dd726b333536322d6a6f797300,rk3562-joystick,platform:Linux,a:b1,b:b0,x:b2,y:b3,back:b8,guide:b10,start:b9,leftstick:b11,rightstick:b12,leftshoulder:b4,rightshoulder:b5,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,leftx:a0,lefty:a1,rightx:a3,righty:a4,lefttrigger:a2,righttrigger:a5,"
+[ -r /proc/bus/input/devices ] && pad_rows /proc/bus/input/devices
 
 # Graphics guard: if the graphics were changed by a menu preset (Ultra, say) or do not exist yet,
 # goes back to the values in default-graphics/. It only touches graphics: volume, controls and
