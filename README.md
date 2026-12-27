@@ -1,6 +1,6 @@
-# Minecraft: Java Edition on the R36S and R36H
+# Minecraft: Java Edition on the R36S, R36H and RG52 Mini
 
-Minecraft: Java Edition 26.3 running **natively on the R36S, R36H and similar RK3326 handhelds**, with no streaming and no Wi-Fi, at around 60 fps.
+Minecraft: Java Edition 26.3 running **natively on the R36S, R36H, RG52 Mini and similar handhelds**, with no streaming and no Wi-Fi, at around 60 fps on the R36H.
 
 This is an unofficial port based on [Horizon](https://github.com/horizon-rust/horizon), a community rewrite of Minecraft in Rust. It adapts Horizon to the console's screen, controls, Mali-G31 GPU and 1 GB of RAM.
 
@@ -9,6 +9,7 @@ This is an unofficial port based on [Horizon](https://github.com/horizon-rust/ho
 ## What you need
 
 - An **R36S, R36H** or similar handheld with the RK3326 chip, running **dArkOS** or dArkOSen, with PortMaster. It is developed and tested on an R36H with dArkOSen, and R36S users report that it works very well. ArkOS and other older systems will probably not open the game (it needs glibc 2.39 or newer).
+  - The **RG52 Mini** (RK3562 chip) works too, from v0.1.3 on. It was tested by a player with **AurknIX**: the picture turns the right way by itself, and L2 and R2 work.
 - A **Windows or Linux** computer (64-bit).
 - **Minecraft: Java Edition 26.3** installed on it, through the official launcher, PrismLauncher or PolyMC. It must be exactly 26.3.
 - About 1.5 GB free on the computer and 1 GB on the SD card.
@@ -26,7 +27,7 @@ This is an unofficial port based on [Horizon](https://github.com/horizon-rust/ho
 
 It finds Minecraft by itself and finishes in a few minutes with the message **"Done!"**.
 
-**4. Copy it to the card.** Turn the console off, put the SD card in your computer and copy the `ports` folder, found inside `sdcard`, to the **EASYROMS** partition. It merges with the `ports` folder already there. There are thousands of small files, so this takes a while. Eject the card safely.
+**4. Copy it to the card.** Turn the console off, put the SD card in your computer and copy the `ports` folder, found inside `sdcard`, to the **EASYROMS** partition (on other systems, the one that holds your games). It merges with the `ports` folder already there. There are thousands of small files, so this takes a while. Eject the card safely.
 
 **5. Play.** On the console, open **Ports → Horizon**.
 
